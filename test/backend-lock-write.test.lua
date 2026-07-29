@@ -7,12 +7,21 @@ local STALE   = assert(os.getenv("MUDIMODEM_STALE"))
 local at_log = {}
 local lock5_reply = '\r\n+QNWLOCK: "common/5g",0\r\n\r\nOK\r\n'
 local lock4_reply = '\r\n+QNWLOCK: "common/4g",0\r\n\r\nOK\r\n'
+local mode_reply = '\r\n+QNWPREFCFG: "mode_pref",NR5G\r\n\r\nOK\r\n'
+local fail_state_writes = false
 local setfeat_calls = {}
 package.loaded["oui.ubus"] = {
   call = function(object, method, params)
     if object == "modem.CPU.AT" and method == "get_result_AT" then
       local cmd = params.cmd
       at_log[#at_log + 1] = cmd .. " @" .. tostring(params.sub_id)
+      if fail_state_writes and
+         (cmd:find('QNWLOCK="common/', 1, true) and cmd:find(',0', 1, true)
+          or cmd:find('QNWPREFCFG="mode_pref",', 1, true)
+          or cmd:find('QNWPREFCFG="nr5g_disable_mode",', 1, true)
+          or cmd:find('QNWLOCK="save_ctrl",', 1, true)) then
+        return { data = "\r\nERROR\r\n" }
+      end
       if cmd == "AT+QSPN" then
         return { data = '\r\n+QSPN: "T-Mobile","T-Mobile","",0,"310260"\r\n\r\nOK\r\n' }
       elseif cmd == 'AT+QNWLOCK="common/4g"' then
@@ -22,7 +31,7 @@ package.loaded["oui.ubus"] = {
       elseif cmd == 'AT+QNWLOCK="save_ctrl"' then
         return { data = '\r\n+QNWLOCK: "save_ctrl",0,0\r\n\r\nOK\r\n' }
       elseif cmd == 'AT+QNWPREFCFG="mode_pref"' then
-        return { data = '\r\n+QNWPREFCFG: "mode_pref",NR5G\r\n\r\nOK\r\n' }
+        return { data = mode_reply }
       elseif cmd == 'AT+QNWPREFCFG="nr5g_disable_mode"' then
         return { data = '\r\n+QNWPREFCFG: "nr5g_disable_mode",0\r\n\r\nOK\r\n' }
       end
@@ -83,6 +92,8 @@ local function reset()
   at_log = {}; glc_calls = {}; exec_cmds = {}; setfeat_calls = {}
   os.remove(PENDING); os.remove(ARMED); os.remove(STALE)
   glc_fail = false
+  fail_state_writes = false
+  mode_reply = '\r\n+QNWPREFCFG: "mode_pref",NR5G\r\n\r\nOK\r\n'
   lock5_reply = '\r\n+QNWLOCK: "common/5g",0\r\n\r\nOK\r\n'
   lock4_reply = '\r\n+QNWLOCK: "common/4g",0\r\n\r\nOK\r\n'
 end
@@ -172,6 +183,18 @@ assert(disable_restored, "revert_now must restore nr5g_disable_mode")
 assert(savectrl_restored, "revert_now must restore save_ctrl")
 assert(not io.open(PENDING, "r"), "pending must be gone after revert")
 
+-- 7a. If the modem rejects a raw restore, do not erase the pending retry
+-- state or falsely reconcile GL's store.
+reset()
+assert(M.set_cell_lock({ rat = "5g", pci = 516, freq = 127490, scs = 15, band = 71 }).ok)
+at_log = {}; glc_calls = {}; fail_state_writes = true
+r = M.revert_now({})
+assert(r.error and r.error:find("pending state kept"), "failed cell restore must report failure")
+assert(io.open(PENDING, "r"), "failed cell restore erased pending state")
+for _, c in ipairs(glc_calls) do
+  assert(not c:find("set_cell_tower"), "must not reconcile GL before raw restore succeeds")
+end
+
 -- 7b. C1: when GL's unlock FAILS, revert_now STILL raw-AT-unlocks (link freed)
 --     and drops the STALE marker so the frontend reconciles later.
 reset()
@@ -210,5 +233,13 @@ r = M.set_cell_lock({ rat = "5g", pci = 516, freq = 127490, scs = 15, band = 71 
 assert(r.error and r.error:find("could not read"), "must refuse when lock state can't be read; got " .. tostring(r.error))
 for _, c in ipairs(glc_calls) do assert(not c:find("set_cell_tower"), "must not call set_cell_tower when lock state is unknown") end
 assert(not io.open(PENDING, "r"), "no pending file must remain after a failed-read refusal")
+
+-- 11. Lock writes also require a complete preference snapshot; otherwise the
+-- watchdog could not undo GL's mode side effects.
+reset()
+mode_reply = '\r\nOK\r\n'
+r = M.set_cell_lock({ rat = "5g", pci = 516, freq = 127490, scs = 15, band = 71 })
+assert(r.error and r.error:find("snapshot"), "missing mode snapshot must fail closed")
+assert(not io.open(PENDING, "r"), "snapshot failure must leave no pending file")
 
 print("backend-lock-write.test.lua: all ok")

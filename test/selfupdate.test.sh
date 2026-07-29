@@ -7,6 +7,17 @@ T=$(mktemp -d)
 LOCK="$T/lock.d"; RESULT="$T/result.json"; LOG="$T/update.log"
 fail() { echo "FAIL: $1" >&2; rm -rf "$T"; exit 1; }
 
+# --- localized-build default: no configured channel must fail closed rather
+# than silently installing the upstream English edition ---
+if MUDIMODEM_UPDATE_LOCK="$LOCK" MUDIMODEM_UPDATE_RESULT="$RESULT" \
+   MUDIMODEM_UPDATE_LOG="$LOG" sh "$SCRIPT"; then
+  fail "unconfigured localized updater unexpectedly succeeded"
+fi
+grep -q '"ok":false' "$RESULT" || fail "disabled updater did not record failure"
+grep -q 'disabled for this localized build' "$RESULT" \
+  || fail "disabled updater did not explain why it refused"
+rm -f "$RESULT"
+
 # --- success path: command exits 0 -> result ok:true, lock cleaned up ---
 MUDIMODEM_UPDATE_LOCK="$LOCK" MUDIMODEM_UPDATE_RESULT="$RESULT" \
 MUDIMODEM_UPDATE_LOG="$LOG" MUDIMODEM_UPDATE_CMD="true" \

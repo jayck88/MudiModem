@@ -6,7 +6,8 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/kevinherzig/MudiModem/main/install.sh | sh
 #
-# Env: MUDIMODEM_REF (branch/tag, default main), MUDIMODEM_BASE (override raw URL).
+# Env: MUDIMODEM_REF (branch/tag, default main), MUDIMODEM_BASE (override raw URL),
+#      MUDIMODEM_LOCAL_DIR (install from a complete local source tree).
 set -eu
 
 REF="${MUDIMODEM_REF:-main}"
@@ -20,7 +21,13 @@ case "$MODEL" in
   *) echo "REFUSING: this is not a GL-E5800 (got: '${MODEL:-unknown}')" >&2; exit 1 ;;
 esac
 
-fetch() { curl -fsSL "$BASE/$1"; }   # curl -f => nonzero on HTTP error => set -e aborts
+fetch() {
+  if [ -n "${MUDIMODEM_LOCAL_DIR:-}" ]; then
+    cat "$MUDIMODEM_LOCAL_DIR/$1"
+  else
+    curl -fsSL "$BASE/$1"
+  fi
+} # curl -f => nonzero on HTTP error => set -e aborts
 
 # Fetch a source file to a temp path first, so a mid-stream curl failure can't
 # leave a truncated file in place (POSIX sh has no pipefail).
@@ -39,6 +46,9 @@ gz_install src/views/mudimodem-tracking.js /www/views/gl-sdk4-ui-mudimodem-track
 gz_install src/views/mudimodem-console.js  /www/views/gl-sdk4-ui-mudimodem-console.common.js.gz
 gz_install src/views/mudimodem-speedtest.js /www/views/gl-sdk4-ui-mudimodem-speedtest.common.js.gz
 gz_install src/at-library.snapshot.json    /www/mudimodem/at-library.json.gz
+cp_install src/i18n/mudimodem-i18n.js      /www/mudimodem/i18n.js                    0644
+cp_install src/i18n/gl-sdk4-ui-mudimodem.en.json /www/i18n/gl-sdk4-ui-mudimodem.en.json 0644
+cp_install src/i18n/gl-sdk4-ui-mudimodem.zh-cn.json /www/i18n/gl-sdk4-ui-mudimodem.zh-cn.json 0644
 cp_install src/menu/mudimodem.json          /usr/share/oui/menu.d/mudimodem.json          0644
 cp_install src/menu/mudimodem-tracking.json /usr/share/oui/menu.d/mudimodem-tracking.json 0644
 cp_install src/menu/mudimodem-speedtest.json /usr/share/oui/menu.d/mudimodem-speedtest.json 0644
@@ -93,7 +103,9 @@ if [ ! -f /etc/mudimodem/battlimit.json ]; then
   echo "  /etc/mudimodem/battlimit.json (default disabled)"
 fi
 /etc/init.d/glbattlimit enable 2>/dev/null || true
-# Do NOT start a limit on install (default disabled; start would no-op anyway).
+# Re-apply a preserved enabled policy after the old watcher was stopped above.
+# A fresh/default-disabled install remains a no-op, as does an unplugged router.
+/etc/init.d/glbattlimit start 2>/dev/null || true
 echo "  battery charge limit stack installed"
 
 lcd_geom=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo "?")
@@ -107,9 +119,11 @@ if [ "$lcd_geom" = "240,320" ]; then
   if [ ! -f /etc/config/mudi ]; then
     cp_install src/lcd/mudi.config   /etc/config/mudi         0644
   fi
-  # renderer python deps: install only what's missing; pillow --nodeps avoids the
-  # libfreetype clash with gl-sdk4-screen-large. Offline-tolerant.
-  LCD_DEPS="python3-light python3-numpy python3-urllib python3-logging python3-ctypes python3-cffi python3-evdev"
+  # Renderer Python deps: install only what's missing. Pillow --nodeps avoids
+  # replacing gl-sdk4-screen-large's libfreetype, but its _imaging extension
+  # still links libtiff.so.6, so install libtiff6 explicitly.
+  # Offline-tolerant.
+  LCD_DEPS="python3-light python3-numpy python3-urllib python3-logging python3-ctypes python3-cffi python3-evdev libtiff6"
   lcd_missing=""
   for p in $LCD_DEPS; do
     opkg list-installed 2>/dev/null | grep -q "^$p " || lcd_missing="$lcd_missing $p"
@@ -141,6 +155,9 @@ for p in \
   /www/views/gl-sdk4-ui-mudimodem-console.common.js.gz \
   /www/views/gl-sdk4-ui-mudimodem-speedtest.common.js.gz \
   /www/mudimodem/at-library.json.gz \
+  /www/mudimodem/i18n.js \
+  /www/i18n/gl-sdk4-ui-mudimodem.en.json \
+  /www/i18n/gl-sdk4-ui-mudimodem.zh-cn.json \
   /usr/share/oui/menu.d/mudimodem.json \
   /usr/share/oui/menu.d/mudimodem-tracking.json \
   /usr/share/oui/menu.d/mudimodem-speedtest.json \

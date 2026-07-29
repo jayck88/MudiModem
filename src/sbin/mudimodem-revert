@@ -60,7 +60,16 @@ at() {  # $1 = AT command, $2 = sub_id
     log "DRY at: $json"
     return 0
   fi
-  ubus call modem.CPU.AT get_result_AT "$json" >> "$LOG" 2>&1
+  out=$(ubus call modem.CPU.AT get_result_AT "$json" 2>&1) || {
+    printf '%s\n' "$out" >> "$LOG"
+    return 1
+  }
+  printf '%s\n' "$out" >> "$LOG"
+  case "$out" in
+    *ERROR*) return 1 ;;
+    *OK*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 set_band() {  # $1 = param (e.g. nr5g_band), $2 = colon list, $3 = sub_id
@@ -75,20 +84,25 @@ restore_from_pending() {
   PREV_nr5g_band=""; PREV_nsa_nr5g_band=""; PREV_lte_band=""
   # shellcheck disable=SC1090
   . "$PENDING"
+  failed=0
   if [ "$KIND" = "cell" ]; then
     # Cell lock: raw-AT unlock saves the LINK now; GL's store is reconciled by
     # the backend once the page can reach it again (the stale marker drives that).
     log "cell revert: unlock common/${RAT:-5g} (sub_id ${SUB_ID:-1})"
-    at "AT+QNWLOCK=\"common/${RAT:-5g}\",0" "${SUB_ID:-1}"
-    [ -n "$PREV_SAVE_CTRL" ]        && at "AT+QNWLOCK=\"save_ctrl\",$PREV_SAVE_CTRL" "${SUB_ID:-1}"
-    [ -n "$PREV_mode_pref" ]        && at "AT+QNWPREFCFG=\"mode_pref\",$PREV_mode_pref" "${SUB_ID:-1}"
-    [ -n "$PREV_nr5g_disable_mode" ] && at "AT+QNWPREFCFG=\"nr5g_disable_mode\",$PREV_nr5g_disable_mode" "${SUB_ID:-1}"
-    : > "$STALE" 2>/dev/null
+    at "AT+QNWLOCK=\"common/${RAT:-5g}\",0" "${SUB_ID:-1}" || failed=1
+    [ -z "$PREV_SAVE_CTRL" ]        || at "AT+QNWLOCK=\"save_ctrl\",$PREV_SAVE_CTRL" "${SUB_ID:-1}" || failed=1
+    [ -z "$PREV_mode_pref" ]        || at "AT+QNWPREFCFG=\"mode_pref\",$PREV_mode_pref" "${SUB_ID:-1}" || failed=1
+    [ -z "$PREV_nr5g_disable_mode" ] || at "AT+QNWPREFCFG=\"nr5g_disable_mode\",$PREV_nr5g_disable_mode" "${SUB_ID:-1}" || failed=1
+    [ "$failed" -ne 0 ] || : > "$STALE" 2>/dev/null
   else
-    [ -n "${PREV_nr5g_band:-}" ]     && set_band "nr5g_band"     "$PREV_nr5g_band"     "${SUB_ID:-1}"
-    [ -n "${PREV_nsa_nr5g_band:-}" ] && set_band "nsa_nr5g_band" "$PREV_nsa_nr5g_band" "${SUB_ID:-1}"
-    [ -n "${PREV_lte_band:-}" ]      && set_band "lte_band"      "$PREV_lte_band"      "${SUB_ID:-1}"
-    [ -n "${PREV_mode_pref:-}" ]     && { log "restore mode_pref -> $PREV_mode_pref"; at "AT+QNWPREFCFG=\"mode_pref\",$PREV_mode_pref" "${SUB_ID:-1}"; }
+    [ -z "${PREV_nr5g_band:-}" ]     || set_band "nr5g_band"     "$PREV_nr5g_band"     "${SUB_ID:-1}" || failed=1
+    [ -z "${PREV_nsa_nr5g_band:-}" ] || set_band "nsa_nr5g_band" "$PREV_nsa_nr5g_band" "${SUB_ID:-1}" || failed=1
+    [ -z "${PREV_lte_band:-}" ]      || set_band "lte_band"      "$PREV_lte_band"      "${SUB_ID:-1}" || failed=1
+    [ -z "${PREV_mode_pref:-}" ]     || { log "restore mode_pref -> $PREV_mode_pref"; at "AT+QNWPREFCFG=\"mode_pref\",$PREV_mode_pref" "${SUB_ID:-1}" || failed=1; }
+  fi
+  if [ "$failed" -ne 0 ]; then
+    log "revert incomplete; pending kept for retry"
+    return 1
   fi
   rm -f "$PENDING"
   log "revert complete; pending cleared"
@@ -114,8 +128,11 @@ case "${1:-}" in
       log "superseded by a newer watchdog (arm no longer ours); no revert"
     else
       log "window elapsed, still pending and arm is ours -> reverting"
-      restore_from_pending
-      append_event "dog" "Auto-revert fired" "No confirm in ${WINDOW}s — previous config restored"
+      if restore_from_pending; then
+        append_event "dog" "Auto-revert fired" "No confirm in ${WINDOW}s — previous config restored"
+      else
+        append_event "dog" "Auto-revert failed" "Modem rejected restore; pending state kept for retry"
+      fi
     fi
     # Clear the marker only if it is still ours (don't stomp a newer watchdog).
     [ "$(cat "$ARMED" 2>/dev/null)" = "$MYNONCE" ] && rm -f "$ARMED"
@@ -123,7 +140,7 @@ case "${1:-}" in
   boot-check)
     if [ -f "$PENDING" ]; then
       log "boot-check: stale pending found -> reverting"
-      restore_from_pending
+      restore_from_pending || exit 1
     else
       log "boot-check: nothing pending"
     fi
@@ -131,16 +148,21 @@ case "${1:-}" in
   panic)
     SUB="${2:-1}"
     log "PANIC restore -> known-good SA (sub_id $SUB)"
-    set_band "nr5g_band" "$KG_SA" "$SUB"
+    failed=0
+    set_band "nr5g_band" "$KG_SA" "$SUB" || failed=1
     # Clear cell locks and reset the prefs a lock can leave behind, so panic
     # returns the modem to a fully open, auto-selecting state.
-    at 'AT+QNWLOCK="common/4g",0' "$SUB"
-    at 'AT+QNWLOCK="common/5g",0' "$SUB"
-    at 'AT+QNWLOCK="save_ctrl",0,0' "$SUB"
-    at 'AT+QNWPREFCFG="mode_pref",AUTO' "$SUB"
+    at 'AT+QNWLOCK="common/4g",0' "$SUB" || failed=1
+    at 'AT+QNWLOCK="common/5g",0' "$SUB" || failed=1
+    at 'AT+QNWLOCK="save_ctrl",0,0' "$SUB" || failed=1
+    at 'AT+QNWPREFCFG="mode_pref",AUTO' "$SUB" || failed=1
     # A 4G lock forces nr5g_disable_mode=1; clear it (Finding M1) so panic
     # actually returns to a fully open, NR5G-capable state rather than 4G-only.
-    at 'AT+QNWPREFCFG="nr5g_disable_mode",0' "$SUB"
+    at 'AT+QNWPREFCFG="nr5g_disable_mode",0' "$SUB" || failed=1
+    if [ "$failed" -ne 0 ]; then
+      log "panic incomplete; pending kept for retry"
+      exit 1
+    fi
     rm -f "$PENDING"
     log "panic complete"
     ;;

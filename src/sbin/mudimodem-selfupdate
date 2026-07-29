@@ -13,7 +13,18 @@ set -u
 LOCK="${MUDIMODEM_UPDATE_LOCK:-/etc/mudimodem/update.lock.d}"
 RESULT="${MUDIMODEM_UPDATE_RESULT:-/etc/mudimodem/update-result.json}"
 LOG="${MUDIMODEM_UPDATE_LOG:-/var/log/mudimodem-update.log}"
-CMD="${MUDIMODEM_UPDATE_CMD:-curl -fsSL https://raw.githubusercontent.com/kevinherzig/MudiModem/main/install.sh | sh}"
+CMD="${MUDIMODEM_UPDATE_CMD:-}"
+
+# This localized build has no public update channel of its own. Falling back to
+# the upstream installer would silently replace the Chinese UI and local fixes
+# with the English upstream build. Tests and an explicitly configured fork may
+# still supply MUDIMODEM_UPDATE_CMD.
+if [ -z "$CMD" ]; then
+  mkdir -p "$(dirname "$RESULT")" 2>/dev/null || true
+  printf '{"ok":false,"finished_at":"%s","error":"automatic updates are disabled for this localized build"}\n' \
+    "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$RESULT"
+  exit 1
+fi
 
 STALE_MIN="${MUDIMODEM_LOCK_STALE_MIN:-10}"
 # A prior run killed by SIGKILL/OOM/power-loss can't fire its EXIT trap, leaving

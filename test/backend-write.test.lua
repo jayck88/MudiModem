@@ -11,11 +11,19 @@ local ARMED   = assert(os.getenv("MUDIMODEM_ARMED"),   "set MUDIMODEM_ARMED")
 -- ---- shim oui.ubus: canned reads, record AT + set_feature_config writes ----
 local at_cmds = {}
 local setfeat_calls = {}
+local fail_writes = false
+local fail_reads = false
 package.loaded["oui.ubus"] = {
   call = function(object, method, params)
     if object == "modem.CPU.AT" and method == "get_result_AT" then
       local cmd = params.cmd
       at_cmds[#at_cmds + 1] = cmd
+      if fail_writes and cmd:find('",', 1, true) then
+        return { data = "\r\nERROR\r\n" }
+      end
+      if fail_reads and cmd:find('QNWPREFCFG="', 1, true) and not cmd:find('",', 1, true) then
+        return { data = "\r\nOK\r\n" }
+      end
       if cmd == "AT+QSPN" then
         return { data = '\r\n+QSPN: "T-Mobile","T-Mobile","",0,"310260"\r\n\r\nOK\r\n' }
       elseif cmd == 'AT+QNWPREFCFG="nr5g_band"' then
@@ -64,7 +72,11 @@ assert(type(M.set_bands) == "function", "set_bands missing")
 assert(type(M.confirm) == "function", "confirm missing")
 
 local function idx(pat) for i, c in ipairs(at_cmds) do if c:find(pat, 1, true) then return i end end end
-local function reset() at_cmds = {}; exec_cmds = {}; setfeat_calls = {}; os.remove(PENDING); os.remove(ARMED) end
+local function reset()
+  at_cmds = {}; exec_cmds = {}; setfeat_calls = {}
+  fail_writes = false; fail_reads = false
+  os.remove(PENDING); os.remove(ARMED)
+end
 
 -- 1. Happy path (SA only): reads previous, arms, then writes; order is safe.
 reset()
@@ -135,6 +147,30 @@ assert(not idx('AT+QNWPREFCFG="nr5g_band",71'), "must NOT write bands without a 
 local pf2 = io.open(PENDING, "r")
 assert(not pf2, "pending must be cleaned up on arm failure"); if pf2 then pf2:close() end
 print("  ok  - no arm => no write, pending cleaned up (THE safety interlock)")
+
+-- 4b. A missing/crossed snapshot must fail before arming: without PREV there
+-- is no truthful revert target.
+reset()
+fail_reads = true
+r = M.set_bands({ sa = { 41 } })
+assert(r.error and r.error:find("snapshot"), "unreadable PREV must fail closed")
+assert(not io.open(PENDING, "r") and not io.open(ARMED, "r"),
+  "snapshot failure must not arm or leave pending")
+
+-- 4c. ubus success carrying modem ERROR is a rejected write, not success.
+-- Keep pending+armed so the watchdog can restore any earlier partial write.
+reset()
+fail_writes = true
+r = M.set_bands({ sa = { 41 } })
+assert(r.error and r.error:find("rejected"), "modem ERROR must surface")
+assert(io.open(PENDING, "r"), "failed/partial write must preserve pending for watchdog")
+assert(io.open(ARMED, "r"), "failed/partial write must leave watchdog armed")
+
+-- 4d. Manual revert must likewise keep its retry state when the modem rejects
+-- the restore instead of falsely reporting success and deleting it.
+r = M.revert_now({})
+assert(r.error and r.error:find("pending state kept"), "failed manual restore must report failure")
+assert(io.open(PENDING, "r"), "failed manual restore erased its retry state")
 
 -- 5. confirm removes pending AND commits kept bands (SA + LTE) AND the mode to
 --    GL's durable config (Path B), via set_feature_config.

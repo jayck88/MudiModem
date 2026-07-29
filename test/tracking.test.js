@@ -225,6 +225,27 @@ test('fetches over RPC (get_history), never touches raw AT or window.__mmHist', 
   assert.doesNotMatch(src, /get_result_AT|QNWPREFCFG/, 'never issues raw AT');
 });
 
+test('a late history reply is ignored after the tracking page is destroyed', async () => {
+  let resolve;
+  global.window = {
+    $axios: { post() { return new Promise((r) => { resolve = r; }); } },
+    $getCookie() { return 'sid'; },
+    removeEventListener() {}
+  };
+  try {
+    const c = loadChunk();
+    const vm = makeVm(c);
+    vm.fetchHistory();
+    c.beforeDestroy.call(vm);
+    resolve({ data: { result: { samples: [s({ t: 2000 })], events: [], now: 2000 } } });
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    assert.deepStrictEqual(vm.samples, [], 'destroyed page does not accept stale data');
+    assert.strictEqual(vm.poll, null);
+  } finally {
+    delete global.window;
+  }
+});
+
 test('updated() re-syncs this.width to the rendered width (no stretched viewBox)', () => {
   const c = loadChunk();
   assert.strictEqual(typeof c.updated, 'function', 'has an updated hook');

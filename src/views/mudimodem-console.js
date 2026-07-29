@@ -66,8 +66,12 @@ module.exports = {
       var q = this.q.toLowerCase();
       if (!q) return lib;
       return lib.filter(function (e) {
-        return (e.title + " " + e.cmd + " " + e.summary + " " + e.cat)
-          .toLowerCase().indexOf(q) !== -1;
+        var fields = [e.title, e.cmd, e.summary, e.cat];
+        var i18n = typeof window !== "undefined" && window.MudiModemI18n;
+        if (i18n && typeof i18n.t === "function") {
+          fields = fields.concat(fields.map(function (v) { return i18n.t(v || ""); }));
+        }
+        return fields.join(" ").toLowerCase().indexOf(q) !== -1;
       });
     },
     cats() {
@@ -117,6 +121,7 @@ module.exports = {
 
   created() {
     this.injectStyle();
+    this.loadI18n();
     if (typeof window !== "undefined" && window.localStorage) {
       this.riskOK = window.localStorage.getItem("mudimodem.riskEnabled") === "1";
     }
@@ -125,6 +130,16 @@ module.exports = {
   },
 
   methods: {
+    loadI18n() {
+      if (typeof window === "undefined" || typeof document === "undefined") return;
+      if (window.MudiModemI18n) { window.MudiModemI18n.start(); return; }
+      if (document.getElementById("mudimodem-i18n-script")) return;
+      var script = document.createElement("script");
+      script.id = "mudimodem-i18n-script";
+      script.src = "/mudimodem/i18n.js?_t=" + Date.now();
+      script.async = true;
+      document.head.appendChild(script);
+    },
     fetchLib() {
       var self = this;
       if (this.libLoading) return;

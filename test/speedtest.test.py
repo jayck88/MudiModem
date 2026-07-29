@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import sys
 import tempfile
 import unittest
 
@@ -27,6 +28,7 @@ st = load(ST_SRC, "mudimodem_speedtest")
 
 STD_SRC = os.path.join(HERE, "..", "src", "sbin", "mudimodem-speedtestd")
 std = load(STD_SRC, "mudimodem_speedtestd")
+LOOPBACK = "lo0" if sys.platform == "darwin" else "lo"
 
 
 class Mbps(unittest.TestCase):
@@ -169,7 +171,7 @@ class MainEndToEnd(unittest.TestCase):
         hist = os.path.join(self.tmp, "speedtests.jsonl")
         status = os.path.join(self.tmp, "status.json")
         lock = os.path.join(self.tmp, "st.lock")
-        rc = st.main(["--device", "lo", "--down-url", self._base(), "--up-url", self._base(),
+        rc = st.main(["--device", LOOPBACK, "--down-url", self._base(), "--up-url", self._base(),
                       "--down-bytes", "10000", "--up-bytes", "10000",
                       "--hist", hist, "--status", status, "--lock", lock,
                       "--trigger", "manual", "--iface", "cellular"])
@@ -190,14 +192,29 @@ class MainEndToEnd(unittest.TestCase):
 
     def test_lock_busy_refuses_a_second_concurrent_run(self):
         lock = os.path.join(self.tmp, "busy.lock")
+        status = os.path.join(self.tmp, "s.json")
+        running = {"running": True, "phase": "upload", "iface": "cellular"}
+        with open(status, "w") as f:
+            json.dump(running, f)
         held = st.acquire_lock(lock)
         try:
-            rc = st.main(["--device", "lo", "--down-url", self._base(), "--up-url", self._base(),
+            rc = st.main(["--device", LOOPBACK, "--down-url", self._base(), "--up-url", self._base(),
                           "--hist", os.path.join(self.tmp, "h.jsonl"),
-                          "--status", os.path.join(self.tmp, "s.json"), "--lock", lock])
+                          "--status", status, "--lock", lock])
         finally:
             held.close()
         self.assertEqual(rc, 2)
+        with open(status) as f:
+            self.assertEqual(json.load(f), running,
+                             "a rejected second run must not overwrite live progress")
+
+    def test_upload_body_is_atomically_created_with_the_requested_size(self):
+        path = st.create_upload_file(12345)
+        try:
+            self.assertEqual(os.path.getsize(path), 12345)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        finally:
+            os.remove(path)
 
     def test_trims_history_to_max_lines(self):
         hist = os.path.join(self.tmp, "many.jsonl")

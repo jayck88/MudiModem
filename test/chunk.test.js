@@ -498,6 +498,7 @@ test('mounted() proactively fetches get_bands so the badges have data on any tab
   vm.loadTracking = function () {};
   c.mounted.call(vm);
   assert.equal(fetched, 1, 'mounted loads the band/lock model up front');
+  vm.stopStripPoll();
 });
 
 test('Diagnostics tab is gone; Tracking is first and the default', () => {
@@ -519,6 +520,7 @@ test('mounted() fetches the tracking chunk on landing', () => {
   vm.loadTracking = function () { called++; };
   c.mounted.call(vm);
   assert.strictEqual(called, 1, 'mounted calls loadTracking when landing on Tracking');
+  vm.stopStripPoll();
 });
 
 // Bands with a seeded SA selection (as fetchBands would set after get_bands).
@@ -954,6 +956,19 @@ test('lock tab: scan target uses the row scs verbatim', () => {
   assert.deepEqual(t.extra, row);
 });
 
+test('lock tab: derives missing LTE band from EARFCN and rejects 0 dBm sentinels', () => {
+  const component = loadChunk();
+  const vm = makeVm(component, LIVE);
+  assert.equal(vm.lteBandFromEarfcn(66786), 66);
+  assert.equal(vm.lteBandFromEarfcn(68911), 71);
+  assert.equal(vm.lteBandFromEarfcn(5035), 12);
+  assert.equal(vm.lteBandFromEarfcn(675), 2);
+  assert.equal(vm.scanBand({ network_type: 'LTE', freq: 66786 }), 66);
+  assert.equal(vm.scanBand({ network_type: 'LTE', freq: 68911 }), 71);
+  assert.equal(vm.validScanRsrp({ rsrp: 0 }), false);
+  assert.equal(vm.validScanRsrp({ rsrp: -90 }), true);
+});
+
 test('scanCells() no-ops while an experiment is pending (method-level guard)', () => {
   const component = loadChunk();
   const vm = makeVm(component, LIVE);
@@ -1378,8 +1393,9 @@ test('doSwitch: RMW on failover config, sets current_sim, reorders priority when
     slot_priority: [1, 2], enable_timing: false, hour: '00', min: '00',
     slot_type: [{ slot: 1, type: 0 }, { slot: 2, type: 0 }] };
   const calls = stubRpc([FCFG, {}]);
+  let vm;
   try {
-    const vm = makeVm(loadChunk(), SPLIT);
+    vm = makeVm(loadChunk(), SPLIT);
     vm.doSwitch(2);
     await new Promise((r) => setImmediate(r));
     assert.equal(calls[0].params[2], 'get_slot_failover_config');
@@ -1391,7 +1407,10 @@ test('doSwitch: RMW on failover config, sets current_sim, reorders priority when
     assert.equal(p.esim2_enable, false);                // passthrough intact
     assert.deepEqual(p.slot_type, FCFG.slot_type);
     assert.equal(vm.switchTarget, 2);
-  } finally { unstubRpc(); }
+  } finally {
+    if (vm) vm.clearSwitchState();
+    unstubRpc();
+  }
 });
 
 test('doSwitch: timeout is EXPECTED (link drops), not an error', async () => {
@@ -1638,6 +1657,25 @@ test('lockCell: an accessDenied is a real failure, not an ambiguous drop', async
     assert.equal(vm.lockVerifying, false);             // no verify path
     assert.equal(vm.pending, null);
     assert.equal(vm.lockBusy, false);
+  } finally { unstubRpc(); }
+});
+
+test('cell-lock verification stops retrying after the page is destroyed', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = stubRpc([{ lock: { l4g: { locked: false }, l5g: { locked: false } } }]);
+  try {
+    const c = loadChunk();
+    const vm = makeVm(c, LIVE);
+    vm.verifyLockAfterDrop({ rat: '5g', pci: 632, freq: 501390 });
+    t.mock.timers.tick(2500);
+    await Promise.resolve(); await Promise.resolve();
+    assert.equal(calls.length, 1, 'first verification probe ran');
+    assert.ok(vm.lockVerifyTimer, 'an unsuccessful probe scheduled a retry');
+
+    c.beforeDestroy.call(vm);
+    t.mock.timers.tick(30000);
+    await Promise.resolve(); await Promise.resolve();
+    assert.equal(calls.length, 1, 'destroyed component issued no more lock RPCs');
   } finally { unstubRpc(); }
 });
 
@@ -1940,6 +1978,287 @@ const BL_ENABLED_NOT_ACTIVE = {
   charger_online: true, available: true, error: null
 };
 
+function batterySamples(endT) {
+  return [
+    { t: endT - 8000, bat_capacity_gauge: 70, bat_capacity_gui: 79,
+      bat_voltage_mv: 4012, bat_current_ma: 220, bat_temp_c: 33.4,
+      bat_charger_online: 1, bat_charge_en: 1, bat_limit_active: 1 },
+    { t: endT - 4000, bat_capacity_gauge: 71, bat_capacity_gui: 80,
+      bat_voltage_mv: 4033, bat_current_ma: 0, bat_temp_c: 34.0,
+      bat_charger_online: 1, bat_charge_en: 0, bat_limit_active: 1 }
+  ];
+}
+
+test('config battery history renders four real-data lanes and limit state', () => {
+  const c = loadChunk();
+  const vm = makeVm(c, LIVE);
+  vm.tab = 'config';
+  vm.battLimit = Object.assign({}, BL_ACTIVE);
+  vm.battHistNow = 100000;
+  vm.battHistNowAt = Date.now();
+  vm.battHist = batterySamples(100000);
+  const tree = vm.renderConfig(h);
+  const txt = textOf(tree);
+  assert.match(txt, /Battery history/, 'history card title');
+  assert.match(txt, /State of charge80%/, 'latest GUI SoC');
+  assert.match(txt, /Voltage4.033 V/, 'latest voltage is shown in volts');
+  assert.match(txt, /Current0 mA/, 'zero current is not hidden');
+  assert.match(txt, /Temperature34.0 °C/, 'latest temperature');
+  assert.match(txt, /Charging blocked by limit/, 'explains charge_en=0 under active limit');
+  const paths = walk(tree).filter((n) => n.tag === 'path' && n.data.attrs && n.data.attrs.d);
+  assert.equal(paths.length, 4, 'one time-series path per battery metric');
+});
+
+test('battery history renders direct Chinese labels in Chinese mode', () => {
+  const oldWindow = global.window, oldDocument = global.document;
+  global.window = { MudiModemI18n: { getLanguage: () => 'zh-CN' } };
+  global.document = { documentElement: { lang: 'zh-CN' } };
+  try {
+    const vm = makeVm(loadChunk(), LIVE);
+    vm.tab = 'config';
+    vm.battLimit = Object.assign({}, BL_ACTIVE);
+    vm.battHistNow = 100000;
+    vm.battHistNowAt = Date.now();
+    vm.battHist = batterySamples(100000);
+    const txt = textOf(vm.renderConfig(h));
+    assert.match(txt, /电池历史/, 'title is component-local Chinese');
+    assert.match(txt, /已接入外部电源 · 已按上限停止充电/, 'status is Chinese');
+    assert.match(txt, /电量80%/, 'metric label is Chinese');
+    assert.match(txt, /现在/, 'axis is Chinese');
+    assert.doesNotMatch(txt, /Battery history|State of charge|Charger connected/,
+      'new chart does not wait for the generic DOM translator');
+  } finally {
+    if (oldWindow === undefined) delete global.window; else global.window = oldWindow;
+    if (oldDocument === undefined) delete global.document; else global.document = oldDocument;
+  }
+});
+
+test('battery history hover selects nearest sample, renders readout, and clears on leave', () => {
+  const vm = makeVm(loadChunk(), LIVE);
+  vm.tab = 'config';
+  vm.battLimit = Object.assign({}, BL_ACTIVE);
+  vm.battHistNow = 100000;
+  vm.battHistNowAt = Date.now();
+  vm.battHist = batterySamples(100000);
+  // Right edge of the plot: nearest sample is the newest one.
+  const pointer = {
+    clientX: 1000,
+    currentTarget: { getBoundingClientRect: () => ({ left: 100, width: 900 }) }
+  };
+  vm.enterBattHover(pointer, 'bat_voltage_mv');
+  assert.equal(vm.battHover.t, 96000);
+  assert.equal(vm.battHoverKey, 'bat_voltage_mv',
+    'mouseenter selects immediately without waiting for the move throttle');
+  assert.equal(vm.battHoverX(vm.battHover), 900,
+    'marker starts at the exact pointer position');
+  vm.selectBattHover(0.998, 'bat_voltage_mv');
+  assert.equal(vm.battHover.t, 96000,
+    'moving inside the same sampling interval keeps the real sample');
+  assert.equal(vm.battHoverX(vm.battHover), 898.2,
+    'marker still follows the pointer between real samples');
+  const tree = vm.renderConfig(h);
+  const txt = textOf(tree);
+  assert.match(txt, /Voltage 4.033 V/, 'floating readout contains hovered metric');
+  const floats = walk(tree).filter((n) =>
+    n.data.staticClass && /\bmm-bhist-float\b/.test(n.data.staticClass));
+  assert.equal(floats.length, 1, 'only the hovered lane gets a floating tooltip');
+  assert.match(textOf(floats[0]), /Voltage 4.033 V/);
+  assert.match(textOf(floats[0]), /\d+s ago · /, 'tooltip shows relative and clock time');
+  assert.match(floats[0].data.staticClass, /edge-right/,
+    'right-edge tooltip is kept inside the plot');
+  assert.equal(walk(tree).filter((n) => n.tag === 'circle').length, 1,
+    'only the hovered metric lane marks the selected point');
+  assert.match(txt, /Range 4.012–4.033 V/, 'observed range explains the curve scale');
+  vm.clearBattHover();
+  assert.equal(vm.battHover, null, 'mouseleave clears the hover readout');
+  assert.equal(vm._battHoverFraction, null, 'mouseleave clears the live marker position');
+});
+
+test('battery history hover can select a narrow spike by pointer proximity', () => {
+  const vm = makeVm(loadChunk(), LIVE);
+  vm.battHistWindow = 60;
+  vm.battHistNow = 3600000;
+  vm.battHistNowAt = Date.now();
+  vm.battHist = [
+    { t: 3590000, bat_current_ma: 0 },
+    { t: 3594000, bat_current_ma: -500 },
+    { t: 3598000, bat_current_ma: 0 }
+  ];
+  const chart = vm.battChartData('bat_current_ma', 0, ' mA', 1);
+  const cache = vm._battChartCache;
+  const target = vm.battHist[1].t + 100;
+  const fraction = (target - cache.start) / (cache.end - cache.start);
+  const spikeY = vm.battMetricY('bat_current_ma', vm.battHist[1],
+    chart.range[0], chart.range[1]);
+  vm.selectBattHover(fraction, 'bat_current_ma', spikeY);
+  assert.equal(vm.battHover.t, 3594000,
+    'pointer near the lower tip chooses the true spike even when another sample is closer in time');
+});
+
+test('battery history scale does not magnify tiny sensor noise', () => {
+  const vm = makeVm(loadChunk(), LIVE);
+  vm.battHist = [
+    { t: 1, bat_voltage_mv: 4060, bat_current_ma: 0, bat_temp_c: 34.0 },
+    { t: 2, bat_voltage_mv: 4061, bat_current_ma: 1, bat_temp_c: 34.1 }
+  ];
+  const volts = vm.battMetricRange('bat_voltage_mv');
+  const amps = vm.battMetricRange('bat_current_ma');
+  const temp = vm.battMetricRange('bat_temp_c');
+  assert.ok(volts[1] - volts[0] >= 100, 'voltage lane spans at least 100 mV');
+  assert.ok(amps[1] - amps[0] >= 200, 'current lane spans at least 200 mA');
+  assert.ok(temp[1] - temp[0] >= 5, 'temperature lane spans at least 5 °C');
+});
+
+test('battery history 24h pointer lookup handles 21600 samples without a linear scan', () => {
+  const vm = makeVm(loadChunk(), LIVE);
+  const end = 100000000;
+  vm.battHistWindow = 1440;
+  vm.battHistNow = end;
+  vm.battHistNowAt = Date.now();
+  vm.battHist = Array.from({ length: 21600 }, (_, i) => ({
+    t: end - (21599 - i) * 4000,
+    bat_capacity_gui: 70 + (i % 10)
+  }));
+  vm.selectBattHover(0.5);
+  assert.ok(vm.battHover, 'selects a sample in a full 24-hour history');
+  assert.ok(Math.abs(vm.battHover.t - (end - 12 * 3600000)) <= 4000,
+    'binary search picks the sample nearest the pointer time');
+});
+
+test('battery history geometry is cached across hover renders and invalidated by new history', () => {
+  const vm = makeVm(loadChunk(), LIVE);
+  const end = 100000000;
+  vm.battHistWindow = 1440;
+  vm.battHistNow = end;
+  vm.battHistNowAt = Date.now();
+  vm.battHist = Array.from({ length: 21600 }, (_, i) => ({
+    t: end - (21599 - i) * 4000,
+    bat_voltage_mv: 4000 + (i % 10)
+  }));
+  const original = vm.battMetricPath;
+  let pathBuilds = 0;
+  vm.battMetricPath = function (...args) {
+    pathBuilds++;
+    return original(...args);
+  };
+  const a = vm.battChartData('bat_voltage_mv', 3, ' V', 1000, null, null);
+  const b = vm.battChartData('bat_voltage_mv', 3, ' V', 1000, null, null);
+  assert.equal(a, b, 'hover rerenders reuse the same geometry object');
+  assert.equal(pathBuilds, 1, 'path is built once for unchanged history');
+  vm.battHist = vm.battHist.concat([{
+    t: end + 4000, bat_voltage_mv: 4011
+  }]);
+  vm.battChartData('bat_voltage_mv', 3, ' V', 1000, null, null);
+  assert.equal(pathBuilds, 2, 'a new history array invalidates the cache');
+});
+
+test('battery history SVG path is pixel-decimated without losing a narrow spike', () => {
+  const vm = makeVm(loadChunk(), LIVE);
+  const end = 100000000;
+  vm.battHistWindow = 1440;
+  vm.battHistNow = end;
+  vm.battHistNowAt = Date.now();
+  vm.battHist = Array.from({ length: 21600 }, (_, i) => ({
+    t: end - (21599 - i) * 4000,
+    bat_current_ma: i === 10800 ? -600 : 0
+  }));
+  const path = vm.battMetricPath('bat_current_ma', -700, 100,
+    end - 1440 * 60000, end);
+  const commands = path.match(/[ML]/g) || [];
+  assert.ok(commands.length <= 1802,
+    '24-hour path emits at most two useful points per screen pixel');
+  assert.match(path, /,36\.8(?:[ML]|$)/,
+    'single-sample current spike remains in the decimated path');
+});
+
+test('partial 24-hour battery history fills the plot and labels its real span', () => {
+  const vm = makeVm(loadChunk(), LIVE);
+  const end = 100000000;
+  vm.battHistWindow = 1440;
+  vm.battHistNow = end;
+  vm.battHistNowAt = Date.now();
+  vm.battHist = [
+    { t: end - 5 * 3600000, bat_voltage_mv: 4010 },
+    { t: end - 1 * 3600000, bat_voltage_mv: 4030 },
+    { t: end, bat_voltage_mv: 4040 }
+  ];
+  const chart = vm.battChartData('bat_voltage_mv', 3, ' V', 1000, null, null);
+  assert.match(chart.path, /^M0\.0,/,
+    'earliest available sample starts at the left edge instead of bunching at the right');
+  assert.match(vm.battChartStartLabel(), /^~5 h ago$/,
+    'axis reports the available duration rather than claiming a full 24 hours');
+});
+
+test('battery history first fetch uses router-relative window and filters old modem-only samples', async () => {
+  const now = 200000;
+  const calls = stubAxios([{
+    now,
+    samples: [{ t: now - 12000, rsrp: -90 }].concat(batterySamples(now)),
+    events: []
+  }]);
+  try {
+    const vm = makeVm(loadChunk(), LIVE);
+    vm.tab = 'config';
+    await vm.fetchBattHistory(true);
+    assert.deepEqual(calls[0].params, { window_ms: 15 * 60000 },
+      'uses duration so browser/router clock skew cannot corrupt the range');
+    assert.equal(vm.battHist.length, 2, 'keeps only battery-bearing samples');
+    assert.ok(Object.isFrozen(vm.battHist),
+      'large immutable history bypasses Vue 2 deep observation');
+    assert.equal(vm.battHistLastT, now - 4000, 'cursor advances to newest raw reply');
+    assert.equal(vm.battHistErr, '');
+  } finally { unstubRpc(); }
+});
+
+test('battery history range switch refetches a full 24 hour window', async () => {
+  const calls = stubAxios([{ now: 500000, samples: batterySamples(500000), events: [] }]);
+  try {
+    const vm = makeVm(loadChunk(), LIVE);
+    vm.tab = 'config';
+    vm.battHist = batterySamples(400000);
+    vm.battHistLastT = 400000;
+    await vm.setBattHistoryWindow(1440);
+    assert.equal(vm.battHistWindow, 1440);
+    assert.deepEqual(calls[0].params, { window_ms: 1440 * 60000 });
+    assert.equal(vm.battHist.length, 2);
+  } finally { unstubRpc(); }
+});
+
+test('battery history range switch supersedes an in-flight shorter request', async () => {
+  global.window = { $axios: {} };
+  const pending = [];
+  try {
+    const vm = makeVm(loadChunk(), LIVE);
+    vm.tab = 'config';
+    vm.rpcSilent = function (method, params) {
+      return new Promise((resolve) => pending.push({ method, params, resolve }));
+    };
+    const shortRequest = vm.fetchBattHistory(true);
+    const longRequest = vm.setBattHistoryWindow(1440);
+    assert.equal(pending.length, 2,
+      'the 24-hour backfill starts even though the initial request is still loading');
+    assert.deepEqual(pending[0].params, { window_ms: 15 * 60000 });
+    assert.deepEqual(pending[1].params, { window_ms: 1440 * 60000 });
+
+    pending[1].resolve({
+      now: 100000000,
+      samples: [{ t: 100000000 - 5 * 3600000, bat_voltage_mv: 4010 },
+        { t: 100000000, bat_voltage_mv: 4040 }]
+    });
+    await longRequest;
+    pending[0].resolve({
+      now: 99900000,
+      samples: [{ t: 99896000, bat_voltage_mv: 3999 }]
+    });
+    await shortRequest;
+    assert.equal(vm.battHist.length, 2);
+    assert.equal(vm.battHist[0].bat_voltage_mv, 4010,
+      'late 15-minute reply cannot overwrite the selected 24-hour history');
+    assert.equal(vm.battHistWindow, 1440);
+    assert.equal(vm.battHistLoading, false);
+  } finally { unstubRpc(); }
+});
+
 test('config tab: device_info retries on a later tab open after a first failure', async () => {
   const c = loadChunk();
   // Per open: device_info, app_version, get_battlimit (in that order).
@@ -1976,7 +2295,33 @@ test('config tab shows battery card when battlimit loaded', () => {
   assert.match(txt, /Limit charging/, 'toggle label');
   assert.match(txt, /80/, 'shows limit_gui');
   assert.match(txt, /% GUI/, 'GUI scale label');
-  assert.match(txt, /71% gauge/, 'shows limit_gauge approx');
+  assert.match(txt, /Low-level reading: target 71%, current 72%/,
+    'raw gauge values are demoted to an explicitly labelled note');
+  const nodes = walk(c.render.call(vm, h));
+  const target = nodes.find((n) => n.data.staticClass === 'mm-v mm-batt-target');
+  const input = nodes.find((n) => n.data.staticClass === 'mm-batt-target-input');
+  const unit = nodes.find((n) => n.data.staticClass === 'mm-batt-unit');
+  assert.ok(target && input && unit, 'target uses the compact battery-target layout');
+  assert.equal(textOf(unit), '% GUI', 'percent sign is attached to the displayed value');
+  assert.equal(input.data.style.width, '2.15ch',
+    'two-digit target reserves only two digits before the percent sign');
+  assert.equal(input.data.style.flex, '0 0 2.15ch');
+  const source = fs.readFileSync(SRC, 'utf8');
+  assert.match(source, /text-align:left/);
+  assert.match(source, /webkit-inner-spin-button/,
+    'number-input spinner cannot reserve space between the value and percent sign');
+});
+
+test('config tab battery target expands to three digits only for 100%', () => {
+  const c = loadChunk();
+  const vm = makeVm(c, LIVE);
+  vm.tab = 'config';
+  vm.battLimit = Object.assign({}, BL_OFF);
+  vm.battLimitDraft = 100;
+  const input = walk(vm.renderConfig(h))
+    .find((n) => n.data.staticClass === 'mm-batt-target-input');
+  assert.equal(input.data.style.width, '3.15ch');
+  assert.equal(input.data.style.flex, '0 0 3.15ch');
 });
 
 test('config tab battery status: Off when disabled', () => {
@@ -1986,9 +2331,8 @@ test('config tab battery status: Off when disabled', () => {
   vm.battLimit = Object.assign({}, BL_OFF);
   vm.battLimitDraft = 80;
   const txt = textOf(vm.renderConfig(h));
-  assert.match(txt, /Off ·/, 'Off status prefix');
-  assert.match(txt, /72% gauge/, 'capacity gauge');
-  assert.match(txt, /81% GUI/, 'capacity gui');
+  assert.match(txt, /Charge limit off · Current ~81%/, 'clear off status');
+  assert.match(txt, /target 71%, current 72%/, 'raw gauge detail');
   assert.match(txt, /Unplugged/, 'charger offline');
 });
 
@@ -1999,9 +2343,10 @@ test('config tab battery status: Armed when enabled and charger offline', () => 
   vm.battLimit = Object.assign({}, BL_ARMED);
   vm.battLimitDraft = 80;
   const txt = textOf(vm.renderConfig(h));
-  assert.match(txt, /Armed · will apply when charger connects/, 'Armed status');
-  assert.doesNotMatch(txt, /Active ·/, 'not Active');
-  assert.doesNotMatch(txt, /Enabled · not active/, 'not the plugged-in stuck line');
+  assert.match(txt, /Charge limit enabled · Target 80% · Waiting for external power · Current ~81%/,
+    'armed state uses plain language');
+  assert.doesNotMatch(txt, /Charge limit running/, 'not running');
+  assert.doesNotMatch(txt, /enabled but not running/, 'not the plugged-in stuck line');
 });
 
 test('config tab battery status: Enabled not active when plugged but watcher off', () => {
@@ -2011,9 +2356,10 @@ test('config tab battery status: Enabled not active when plugged but watcher off
   vm.battLimit = Object.assign({}, BL_ENABLED_NOT_ACTIVE);
   vm.battLimitDraft = 80;
   const txt = textOf(vm.renderConfig(h));
-  assert.match(txt, /Enabled · not active/, 'honest stuck/failed apply line');
-  assert.doesNotMatch(txt, /Armed ·/, 'not Armed while charger online');
-  assert.doesNotMatch(txt, /Active ·/, 'not Active');
+  assert.match(txt, /Charge limit enabled but not running · Target 80% · Current ~81%/,
+    'honest stuck/failed apply line');
+  assert.doesNotMatch(txt, /Waiting for external power/, 'not waiting while charger online');
+  assert.doesNotMatch(txt, /Charge limit running/, 'not running');
   assert.match(txt, /Plugged in/, 'charger online');
 });
 
@@ -2023,10 +2369,36 @@ test('config tab battery status: Active when watcher running', () => {
   vm.tab = 'config';
   vm.battLimit = Object.assign({}, BL_ACTIVE);
   vm.battLimitDraft = 80;
+  vm.battHistNow = 100000;
+  vm.battHistNowAt = Date.now();
+  vm.battHist = batterySamples(100000);
   const txt = textOf(vm.renderConfig(h));
-  assert.match(txt, /Active ·/, 'Active status');
-  assert.match(txt, /71% gauge/, 'active_gauge in status');
+  assert.match(txt, /Charge limit running · Target 80% · Current ~77% · Charging stopped/,
+    'plain status and confirmed stop state');
+  assert.match(txt, /Low-level reading: target 71%, current 68%/, 'raw detail remains available');
   assert.match(txt, /Plugged in/, 'charger online');
+});
+
+test('config tab battery status is direct, readable Chinese', () => {
+  const oldWindow = global.window, oldDocument = global.document;
+  global.window = { MudiModemI18n: { getLanguage: () => 'zh-CN' } };
+  global.document = { documentElement: { lang: 'zh-CN' } };
+  try {
+    const vm = makeVm(loadChunk(), LIVE);
+    vm.tab = 'config';
+    vm.battLimit = Object.assign({}, BL_ACTIVE, {
+      capacity_gauge: 73, capacity_gui: 82
+    });
+    vm.battHistNow = 100000;
+    vm.battHistNowAt = Date.now();
+    vm.battHist = batterySamples(100000);
+    const txt = textOf(vm.renderConfig(h));
+    assert.match(txt, /状态限充运行中 · 目标 80% · 当前约 82% · 已停止充电/);
+    assert.match(txt, /底层读数：目标 71%，当前 73%/);
+  } finally {
+    if (oldWindow === undefined) delete global.window; else global.window = oldWindow;
+    if (oldDocument === undefined) delete global.document; else global.document = oldDocument;
+  }
 });
 
 test('config tab battery: unavailable shows static note, no controls', () => {
@@ -2327,6 +2699,11 @@ test('lcd tab: enabled renders controls + Running status', () => {
   assert.match(txt, /Brightness/, 'brightness row');
   assert.match(txt, /Screen timeout/, 'timeout row');
   assert.match(txt, /Default page/, 'default page row');
+  assert.match(txt, /Signal/, 'Signal is available as a default page');
+  assert.match(txt, /Speedtest/, 'Speedtest is available as a default page');
+  assert.match(txt, /WiFi/, 'WiFi is available as a default page');
+  assert.match(txt, /System/, 'System is available as a default page');
+  assert.match(txt, /Ethernet/, 'Ethernet is available as a default page');
   assert.match(txt, /Running/, 'status Running');
   // knobs enabled when lc.enabled
   const num = nodes.find((n) => n.tag === 'input' && (n.data.attrs || {}).type === 'number');

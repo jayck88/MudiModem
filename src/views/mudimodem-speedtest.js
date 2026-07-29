@@ -53,7 +53,8 @@ module.exports = (function () {
         lastResult: null,
         statusPoll: null,
         schedule: null, scheduleErr: "", scheduleSaving: false,
-        cursor: null, pinned: null, width: 900
+        cursor: null, pinned: null, width: 900,
+        stopped: false
       };
     },
 
@@ -68,6 +69,8 @@ module.exports = (function () {
     mounted: function () {
       var self = this;
       if (typeof window === "undefined") return;
+      this.stopped = false;
+      this.loadI18n();
       this.measure();
       this._onResize = function () { self.measure(); };
       window.addEventListener("resize", this._onResize);
@@ -77,11 +80,23 @@ module.exports = (function () {
       this.fetchStatus(true);
     },
     beforeDestroy: function () {
+      this.stopped = true;
       if (this.statusPoll) clearInterval(this.statusPoll);
+      this.statusPoll = null;
       if (typeof window !== "undefined" && this._onResize) window.removeEventListener("resize", this._onResize);
     },
 
     methods: {
+      loadI18n: function () {
+        if (typeof window === "undefined" || typeof document === "undefined") return;
+        if (window.MudiModemI18n) { window.MudiModemI18n.start(); return; }
+        if (document.getElementById("mudimodem-i18n-script")) return;
+        var script = document.createElement("script");
+        script.id = "mudimodem-i18n-script";
+        script.src = "/mudimodem/i18n.js?_t=" + Date.now();
+        script.async = true;
+        document.head.appendChild(script);
+      },
       measure: function () {
         if (this.$refs && this.$refs.graph && this.$refs.graph.clientWidth)
           this.width = this.$refs.graph.clientWidth;
@@ -103,6 +118,10 @@ module.exports = (function () {
           .then(function (r) {
             self.results = (r && r.results) || [];
             self.resultsErr = ""; self.resultsLoading = false;
+            // The graph ref does not exist during the loading placeholder.
+            // Measure again after Vue has mounted the real graph; otherwise it
+            // keeps the 900px fallback and the SVG is squeezed to the card.
+            if (self.$nextTick) self.$nextTick(function () { self.measure(); });
           })
           .catch(function (e) {
             self.resultsErr = (e && (e.message || e.type)) || "could not load history";
@@ -119,6 +138,7 @@ module.exports = (function () {
         var self = this;
         this.rpc("get_speedtest_status", {})
           .then(function (r) {
+            if (self.stopped) return;
             self.status = r || { running: false };
             if (self.status.running && startPollIfRunning) self.startPoll();
             if (!self.status.running && self.statusPoll) {
@@ -130,7 +150,7 @@ module.exports = (function () {
       },
       startPoll: function () {
         var self = this;
-        if (this.statusPoll) return;
+        if (this.stopped || this.statusPoll) return;
         this.statusPoll = setInterval(function () { self.fetchStatus(false); }, 1000);
       },
       stopPollAndRefresh: function () {
@@ -252,7 +272,7 @@ module.exports = (function () {
           "No results yet for this interface. Run a speed test above.");
 
         var W = this.width, PADL = 34, PADR = 12, PLOT_H = 160, LAT_H = 40, GAP = 14;
-        var plotTop = 10, plotBot = plotTop + PLOT_H;
+        var plotTop = 4, plotBot = plotTop + PLOT_H;
         var latTop = plotBot + GAP, latBot = latTop + LAT_H;
         var n = results.length;
         var xOf = function (i) { return n <= 1 ? PADL : PADL + i / (n - 1) * (W - PADL - PADR); };
@@ -269,10 +289,6 @@ module.exports = (function () {
         var latYOf = function (v) { return latBot - (Math.max(0, v || 0) / (maxLatency * 1.15)) * LAT_H; };
 
         var kids = [];
-        kids.push(h("rect", { attrs: { x: PADL, y: 0, width: 10, height: 3, fill: "var(--primary)" } }));
-        kids.push(h("text", { attrs: { x: PADL + 14, y: 6, "font-size": 9.5, fill: "var(--text-badge)" } }, "Download"));
-        kids.push(h("rect", { attrs: { x: PADL + 78, y: 0, width: 10, height: 3, fill: "var(--success)" } }));
-        kids.push(h("text", { attrs: { x: PADL + 92, y: 6, "font-size": 9.5, fill: "var(--text-badge)" } }, "Upload"));
 
         [plotTop, plotBot].forEach(function (yy) {
           kids.push(h("line", { attrs: { x1: PADL, x2: W - PADR, y1: yy, y2: yy,
@@ -320,7 +336,13 @@ module.exports = (function () {
         }
 
         var svg = h("svg", { ref: "svg", attrs: { viewBox: "0 0 " + W + " " + (latBot + 4),
-          width: W, height: latBot + 4, preserveAspectRatio: "none" } }, kids);
+          width: W, height: latBot + 4 } }, kids);
+        // Keep labels outside the SVG so browser scaling can never stretch or
+        // squash CJK glyphs. They inherit the exact same UI font as the page.
+        var legend = h("div", { staticClass: "mms-chart-legend" }, [
+          h("span", [h("i", { staticClass: "down" }), "Download"]),
+          h("span", [h("i", { staticClass: "up" }), "Upload"])
+        ]);
 
         var nearestIdx = function (evX) {
           if (n <= 1) return 0;
@@ -359,7 +381,7 @@ module.exports = (function () {
         }
 
         return h("div", { ref: "graph", staticClass: "mms-graph",
-          on: { mousemove: onMove, mouseleave: onLeave, click: onClick } }, [svg, tip]);
+          on: { mousemove: onMove, mouseleave: onLeave, click: onClick } }, [legend, svg, tip]);
       },
       injectStyle: function () {
         if (typeof document === "undefined" || document.getElementById(this.styleId)) return;
@@ -377,8 +399,11 @@ module.exports = (function () {
           '.mms-sched{display:flex;align-items:center;gap:10px;margin-top:10px;font-size:12px}' +
           '.mms-sched-toggle{display:flex;align-items:center;gap:6px;cursor:pointer}' +
           '.mms-empty{padding:24px 0;text-align:center;color:var(--text-hint);font-size:12.5px}' +
-          '.mms-graph{position:relative;cursor:crosshair}.mms-graph svg{display:block;width:100%}' +
-          '.mms-tip{position:absolute;top:8px;left:8px;pointer-events:none;z-index:5;background:var(--background-card);border:1px solid var(--border);border-radius:4px;box-shadow:0 2px 8px rgba(0,0,0,.12);padding:8px 10px;min-width:170px}' +
+          '.mms-graph{position:relative;cursor:crosshair}.mms-graph svg{display:block;width:100%;height:auto}' +
+          '.mms-chart-legend{display:flex;align-items:center;gap:28px;height:24px;padding-left:34px;color:var(--text-badge);font-size:12px;line-height:24px}' +
+          '.mms-chart-legend span{display:inline-flex;align-items:center;gap:7px;white-space:nowrap}' +
+          '.mms-chart-legend i{display:inline-block;width:16px;height:3px}.mms-chart-legend i.down{background:var(--primary)}.mms-chart-legend i.up{background:var(--success)}' +
+          '.mms-tip{position:absolute;top:30px;left:8px;pointer-events:none;z-index:5;background:var(--background-card);border:1px solid var(--border);border-radius:4px;box-shadow:0 2px 8px rgba(0,0,0,.12);padding:8px 10px;min-width:170px}' +
           '.mms-tip .t{font-size:10.5px;color:var(--text-badge);margin-bottom:5px}' +
           '.mms-tip-row{display:flex;justify-content:space-between;gap:14px;font-size:11.5px;padding:1px 0}' +
           '.mms-tip-row b{font-weight:600;color:var(--text-title)}' +

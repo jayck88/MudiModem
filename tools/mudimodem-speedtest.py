@@ -221,6 +221,30 @@ def append_result(path, result):
     trim_history(path)
 
 
+def create_upload_file(size):
+    """Securely create and fill the temporary upload body.
+
+    mkstemp opens the new path atomically.  Do not use tempfile.mktemp here:
+    this runner is root, so a predictable-name/symlink race in /tmp could turn
+    the subsequent open("wb") into an overwrite of another file.
+    """
+    fd, path = tempfile.mkstemp(prefix="mudimodem-st-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(os.urandom(size))
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
+    return path
+
+
 def _next(argv, i, flag):
     """argv[i+1], or a clean SystemExit instead of an IndexError if it's missing."""
     if i + 1 >= len(argv):
@@ -276,8 +300,8 @@ def main(argv):
     cfg = parse_args(argv)
     lock = acquire_lock(cfg["lock"])
     if lock is None:
-        write_status(cfg["status"], {"running": False, "phase": "error",
-                                      "message": "another test is already running"})
+        # Another process owns the shared status as well as the test lock. Do
+        # not replace its live progress with a false "not running" error.
         return 2
     try:
         if cfg["device"]:
@@ -301,9 +325,7 @@ def main(argv):
             return 4
 
         write_status(cfg["status"], {"running": True, "phase": "upload", "iface": cfg["iface"]})
-        upload_path = tempfile.mktemp(prefix="mudimodem-st-")
-        with open(upload_path, "wb") as f:
-            f.write(os.urandom(cfg["up_bytes"]))
+        upload_path = create_upload_file(cfg["up_bytes"])
         try:
             up_mbps = run_upload(device, cfg, upload_path)
         finally:

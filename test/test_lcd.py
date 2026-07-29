@@ -4,12 +4,14 @@ Run from the repo root:  python3 -m unittest discover -s tests -v
 """
 import contextlib
 import io
+import json
 import os
 import re
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -79,6 +81,46 @@ class TestMockApp(unittest.TestCase):
         seen = []
         mudi.MockApp().subscribe("nope.nothing", seen.append)
         self.assertEqual(seen, [])
+
+
+class TestDataSourceLifecycle(unittest.TestCase):
+    def test_quick_restart_cannot_revive_the_previous_runner(self):
+        class Probe(mudi.DataSource):
+            def __init__(self):
+                super().__init__()
+                self.tokens = []
+
+            def _run(self, stop=None):
+                stop = stop or self._stop
+                self.tokens.append(stop)
+                stop.wait(1)
+
+        src = Probe()
+        src._wake()
+        first_stop, first_thread = src._stop, src._thread
+        first_stop.set()
+        src._wake()
+        second_stop, second_thread = src._stop, src._thread
+        try:
+            self.assertIsNot(first_stop, second_stop)
+            self.assertTrue(first_stop.is_set(),
+                            "starting a new page must not clear the old runner's stop token")
+            self.assertFalse(second_stop.is_set())
+        finally:
+            second_stop.set()
+            first_thread.join(timeout=1)
+            second_thread.join(timeout=1)
+
+
+class TestChineseScreenFont(unittest.TestCase):
+    def test_tutugreen_font_is_preferred_when_installed(self):
+        with mock.patch.object(mudi.os.path, "isfile", return_value=True):
+            self.assertEqual(mudi._device_font("default_bold.ttf"),
+                             "default_bold_tutu_zh-cn.ttf")
+
+    def test_stock_font_remains_the_fallback(self):
+        with mock.patch.object(mudi.os.path, "isfile", return_value=False):
+            self.assertEqual(mudi._device_font("default_bold.ttf"), "default_bold.ttf")
 
 
 METRIC_PAGES = ("SignalPage", "WifiPage", "SystemPage", "EthernetPage")
@@ -578,7 +620,7 @@ class TestMockPreview(unittest.TestCase):
         # of _mock's "wrote ..." lines.
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
             for style in ("hero", "arc"):
-                for which in ("signal", "wifi", "system", "eth", "settings"):
+                for which in ("signal", "wifi", "system", "eth", "settings", "speedtest"):
                     mudi._mock(which, style, outdir=d)
                     path = os.path.join(d, "mudi_%s_%s.png" % (which, style))
                     self.assertTrue(os.path.exists(path), path)
@@ -725,6 +767,18 @@ class TestCellularSampleMapping(unittest.TestCase):
         self.assertEqual(s["sim.carrier"], "T-Mobile")
         self.assertEqual(s["sim.slot"], "1")
 
+    def test_repeated_timed_signal_samples_reach_the_graph_but_status_is_deduped(self):
+        src = mudi.CellularSource()
+        rsrp, cell = [], []
+        src._subs["signal.rsrp"] = [rsrp.append]
+        src._subs["cell.id"] = [cell.append]
+        src._emit_sample(self.SAMPLE)
+        src._emit_sample(self.SAMPLE)
+        self.assertEqual(rsrp, [-101, -101],
+                         "a flat signal still contributes one graph point per sample")
+        self.assertEqual(cell, ["187461035"],
+                         "ordinary status fields remain change-only")
+
     def test_null_metrics_do_not_crash_and_show_dashes(self):
         s = self.collect({"slot": 1, "id": None, "band": None, "mode": None,
                           "rsrp": None, "rsrq": None, "sinr": None,
@@ -737,6 +791,81 @@ class TestCellularSampleMapping(unittest.TestCase):
         self.assertEqual(s["signal.level"], 0)
         self.assertNotIn("sim.carrier", s)          # empty carrier is not emitted
         self.assertNotIn("signal.rsrp", s)          # null rsrp is not emitted
+
+    def test_latest_file_keeps_page_populated_when_socket_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as d:
+            latest = os.path.join(d, "latest.json")
+            with open(latest, "w") as f:
+                json.dump(self.SAMPLE, f)
+            src = mudi.CellularSource(sock=os.path.join(d, "missing.sock"),
+                                      latest=latest)
+            seen = {}
+            for k in src.provides:
+                src._subs[k] = [(lambda kk: (lambda v: seen.__setitem__(kk, v)))(k)]
+            src._replay_latest()
+            self.assertEqual(seen["signal.rsrp"], -101)
+            self.assertEqual(seen["cell.band"], "n71")
+            self.assertEqual(seen["sim.carrier"], "T-Mobile")
+
+
+class TestWifiSource(unittest.TestCase):
+    AP_5G = {
+        "mode": "Master", "ssid": "GL-E5800-5G", "frequency": 5180,
+        "quality": 70, "quality_max": 70, "signal": -36,
+        "bitrate": 887200, "channel": 36, "htmode": "HE80",
+    }
+    AP_24G = {
+        "mode": "Master", "ssid": "GL-E5800-2G", "frequency": 2437,
+        "quality": 60, "quality_max": 70, "signal": -40,
+        "bitrate": 31600, "channel": 6, "htmode": "HT20",
+    }
+
+    def poll(self, infos, clients=None):
+        old = mudi._ubus
+        clients = clients or {}
+        def fake(obj, method, args):
+            if obj == "iwinfo" and method == "devices":
+                return {"devices": list(infos)}
+            if obj == "iwinfo" and method == "info":
+                return infos[args["device"]]
+            if obj == "gl-clients":
+                return {"clients": clients}
+            return {}
+        try:
+            mudi._ubus = fake
+            src = mudi.WifiSource()
+            src.poll()
+            return src._last
+        finally:
+            mudi._ubus = old
+
+    def test_ap_mode_uses_5ghz_radio_instead_of_leaving_page_blank(self):
+        got = self.poll(
+            {"wlan0": self.AP_24G, "wlan1": self.AP_5G},
+            {"a": {"online": True}, "b": {"online": False},
+             "c": {"online": True}},
+        )
+        self.assertEqual(got["wifi.mode"], "AP")
+        self.assertEqual(got["wifi.ssid"], "GL-E5800-5G")
+        self.assertEqual(got["wifi.band"], "5 GHz")
+        self.assertEqual(got["wifi.signal"], -36)
+        self.assertEqual(got["wifi.rate"], "887 M")
+        self.assertEqual(got["wifi.chan"], 36)
+        self.assertEqual(got["wifi.freq"], "5180 MHz")
+        self.assertEqual(got["wifi.width"], "HE80")
+        self.assertEqual(got["wifi.clients"], 2)
+
+    def test_repeater_mode_prefers_client_uplink(self):
+        client = {
+            "mode": "Client", "ssid": "Upstream", "frequency": 2437,
+            "quality": 49, "quality_max": 70, "signal": -61,
+            "bitrate": 144400, "channel": 6, "htmode": "HT40",
+        }
+        got = self.poll({"ap": self.AP_5G, "sta": client})
+        self.assertEqual(got["wifi.mode"], "RPT")
+        self.assertEqual(got["wifi.ssid"], "Upstream")
+        self.assertEqual(got["wifi.signal"], -61)
+        self.assertEqual(got["wifi.ap"], "GL-E5800-5G")
 
 
 class TestSighupReload(unittest.TestCase):
@@ -770,10 +899,112 @@ class TestSighupReload(unittest.TestCase):
 
 
 class TestLcdPages(unittest.TestCase):
-    def test_only_cellular_status_page_is_mounted(self):
+    def test_all_five_pages_are_mounted_in_order(self):
         pages = mudi.lcd_pages(mudi.MockApp())
-        self.assertEqual(len(pages), 1, "front panel should mount exactly one page")
-        self.assertIsInstance(pages[0], mudi.SignalPage, "the sole page is the cellular status page")
+        self.assertEqual(
+            [type(page) for page in pages],
+            [mudi.SignalPage, mudi.SpeedtestPage, mudi.WifiPage,
+             mudi.SystemPage, mudi.EthernetPage],
+        )
+
+    def test_default_page_setting_offers_all_five_pages(self):
+        page = mudi.SettingsPage(mudi.MockApp())
+        rows = [row for row in page.rows
+                if isinstance(row, mudi.StepperRow) and row.skey == "default_page"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].options, ["0", "1", "2", "3", "4"])
+        self.assertEqual(
+            [rows[0].fmt(value) for value in rows[0].options],
+            ["Signal", "Speedtest", "WiFi", "System", "Ethernet"],
+        )
+
+
+class TestSpeedtestSource(unittest.TestCase):
+    def test_reads_live_done_result_without_starting_a_process(self):
+        with tempfile.TemporaryDirectory() as d:
+            status = os.path.join(d, "status.json")
+            hist = os.path.join(d, "history.jsonl")
+            result = {"down_mbps": 128.6, "up_mbps": 18.4,
+                      "latency_ms": 31.2, "jitter_ms": 5.1}
+            with open(status, "w") as f:
+                json.dump({"running": False, "phase": "done", "result": result}, f)
+            src = mudi.SpeedtestSource(status, hist, "/fake/runner.py")
+            src.poll()
+            self.assertFalse(src._last["speed.running"])
+            self.assertEqual(src._last["speed.phase"], "done")
+            self.assertEqual(src._last["speed.down"], 128.6)
+            self.assertEqual(src._last["speed.up"], 18.4)
+
+    def test_falls_back_to_latest_persisted_result_after_reboot(self):
+        with tempfile.TemporaryDirectory() as d:
+            status = os.path.join(d, "missing-status.json")
+            hist = os.path.join(d, "history.jsonl")
+            with open(hist, "w") as f:
+                f.write(json.dumps({"t": 1, "down_mbps": 10}) + "\n")
+                f.write(json.dumps({"t": 2, "down_mbps": 20, "up_mbps": 5}) + "\n")
+            src = mudi.SpeedtestSource(status, hist, "/fake/runner.py")
+            src.poll()
+            self.assertEqual(src._last["speed.down"], 20)
+            self.assertEqual(src._last["speed.up"], 5)
+
+    def test_running_status_does_not_present_an_old_result_as_live(self):
+        with tempfile.TemporaryDirectory() as d:
+            status = os.path.join(d, "status.json")
+            hist = os.path.join(d, "history.jsonl")
+            with open(status, "w") as f:
+                json.dump({"running": True, "phase": "download"}, f)
+            with open(hist, "w") as f:
+                f.write(json.dumps({"t": 1, "down_mbps": 999}) + "\n")
+            src = mudi.SpeedtestSource(status, hist, "/fake/runner.py")
+            src.poll()
+            self.assertTrue(src._last["speed.running"])
+            self.assertIsNone(src._last["speed.down"])
+
+    def test_start_uses_the_shared_cellular_runner_and_clears_old_values(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = mudi.SpeedtestSource(os.path.join(d, "status.json"),
+                                       os.path.join(d, "history.jsonl"),
+                                       "/shared/runner.py")
+            src._last["speed.down"] = 99
+            with mock.patch.object(mudi.subprocess, "Popen") as popen:
+                self.assertTrue(src.start())
+            popen.assert_called_once_with(
+                ["python3", "/shared/runner.py", "--trigger", "manual",
+                 "--iface", "cellular"],
+                stdout=mudi.subprocess.DEVNULL, stderr=mudi.subprocess.DEVNULL,
+                start_new_session=True)
+            self.assertTrue(src._last["speed.running"])
+            self.assertEqual(src._last["speed.phase"], "starting")
+            self.assertIsNone(src._last["speed.down"])
+
+
+class TestSpeedtestPage(unittest.TestCase):
+    def test_mock_result_is_bound_into_the_panel(self):
+        page = mudi.SpeedtestPage(mudi.MockApp())
+        page.wire()
+        self.assertEqual(page.panel.vals["speed.down"], 128.6)
+        self.assertEqual(page.panel.vals["speed.latency"], 31.2)
+
+    def test_start_button_opens_a_chinese_data_warning(self):
+        app = mudi.MockApp()
+        page = mudi.SpeedtestPage(app)
+        page.wire()
+        page.panel.vals["speed.running"] = False
+        x0, y0, x1, y1 = page.panel.BUTTON
+        self.assertTrue(page.on_touch((x0+x1)/2, (y0+y1)/2))
+        self.assertIsInstance(app.modal, mudi.Confirm)
+        self.assertIn("22 MB", app.modal.msg)
+        self.assertEqual(app.modal.cancel_label, "取消")
+        self.assertEqual(app.modal.ok_label, "开始")
+
+    def test_running_test_consumes_the_button_touch_without_opening_modal(self):
+        app = mudi.MockApp()
+        page = mudi.SpeedtestPage(app)
+        page.wire()
+        page.panel.vals["speed.running"] = True
+        x0, y0, x1, y1 = page.panel.BUTTON
+        self.assertTrue(page.on_touch((x0+x1)/2, (y0+y1)/2))
+        self.assertIsNone(app.modal)
 
 
 if __name__ == "__main__":

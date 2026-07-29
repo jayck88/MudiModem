@@ -18,6 +18,13 @@ run() {  # runs the watchdog with isolated env; extra env in $EXTRA
       MUDIMODEM_ARMED="$WORK/armed" MUDIMODEM_WINDOW="${WIN:-1}" \
       MUDIMODEM_STALE="$WORK/stale" sh "$SCRIPT" "$@"
 }
+run_fail_at() {
+  P="$WORK/pending"; L="$WORK/log"
+  env PATH="$WORK:$PATH" MUDIMODEM_DRY=0 MUDIMODEM_PENDING="$P" \
+      MUDIMODEM_LOG="$L" MUDIMODEM_ARMED="$WORK/armed" \
+      MUDIMODEM_WINDOW="${WIN:-1}" MUDIMODEM_STALE="$WORK/stale" \
+      sh "$SCRIPT" "$@"
+}
 mkpending() { printf 'SUB_ID=1\nPREV_nr5g_band=%s\n' "$1" > "$WORK/pending"; }
 inlog() { grep -q "$1" "$WORK/log" 2>/dev/null; }
 
@@ -102,6 +109,22 @@ inlog "superseded"               && pass "W1 logged stand-down" || fail "W1 did 
 inlog "reverting"                && fail "superseded W1 reverted anyway!" || pass "superseded W1 did not revert"
 [ -f "$WORK/pending" ]           && pass "pending left intact for the new owner" || fail "W1 wrongly cleared pending"
 [ "$(cat "$WORK/armed" 2>/dev/null)" = "999999" ] && pass "newer arm marker left intact" || fail "W1 stomped the newer arm marker"
+
+echo "10. failed modem restore keeps pending state for a later retry"
+cat > "$WORK/ubus" <<'EOF'
+#!/bin/sh
+echo '{"data":"ERROR"}'
+exit 0
+EOF
+chmod +x "$WORK/ubus"
+rm -f "$WORK/log"; mkpending "71"
+if run_fail_at boot-check; then
+  fail "failed AT restore was reported as success"
+else
+  pass "failed AT restore returns failure"
+fi
+[ -f "$WORK/pending" ]            && pass "pending preserved after failed restore" || fail "failed restore erased pending"
+inlog "revert incomplete"         && pass "failure logged explicitly" || fail "failed restore not logged"
 
 echo
 if [ "$FAILED" = "0" ]; then echo "ALL REVERT TESTS PASSED"; else echo "REVERT TESTS FAILED"; exit 1; fi

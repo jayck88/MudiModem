@@ -22,6 +22,9 @@ FILES="
 /www/views/gl-sdk4-ui-mudimodem-console.common.js.gz
 /www/views/gl-sdk4-ui-mudimodem-speedtest.common.js.gz
 /www/mudimodem/at-library.json.gz
+  /www/mudimodem/i18n.js
+  /www/i18n/gl-sdk4-ui-mudimodem.en.json
+  /www/i18n/gl-sdk4-ui-mudimodem.zh-cn.json
 /usr/share/oui/menu.d/mudimodem.json
 /usr/share/oui/menu.d/mudimodem-tracking.json
 /usr/share/oui/menu.d/mudimodem-speedtest.json

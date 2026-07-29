@@ -53,7 +53,7 @@ module.exports = (function () {
       return { winW: 15, pinnedM: null, tick: 0, live: true, width: 900,
         styleId: "mmt-css", cursor: null, poll: null,
         samples: [], events: [], lastT: 0, serverNow: 0, serverNowAt: 0,
-        loading: true, err: "", fetching: false,
+        loading: true, err: "", fetching: false, stopped: false,
         // how far back we've fetched (epoch ms, BOX clock); null = nothing yet.
         // A larger range only refetches when it reaches earlier than this.
         // pendingWindow holds a range request (in minutes) that arrived while a
@@ -75,6 +75,8 @@ module.exports = (function () {
     mounted: function () {
       var self = this;
       if (typeof window === "undefined") return;
+      this.stopped = false;
+      this.loadI18n();
       this.measure();
       this.parseHash();
       this._onResize = function () { self.measure(); };
@@ -92,11 +94,23 @@ module.exports = (function () {
     // and Vue skips the reactive write when unchanged, so this converges — no loop.
     updated: function () { this.measure(); },
     beforeDestroy: function () {
+      this.stopped = true;
       if (this.poll) clearInterval(this.poll);
+      this.poll = null;
       if (typeof window !== "undefined" && this._onResize) window.removeEventListener("resize", this._onResize);
     },
 
     methods: {
+      loadI18n: function () {
+        if (typeof window === "undefined" || typeof document === "undefined") return;
+        if (window.MudiModemI18n) { window.MudiModemI18n.start(); return; }
+        if (document.getElementById("mudimodem-i18n-script")) return;
+        var script = document.createElement("script");
+        script.id = "mudimodem-i18n-script";
+        script.src = "/mudimodem/i18n.js?_t=" + Date.now();
+        script.async = true;
+        document.head.appendChild(script);
+      },
       // ---- data ----
       // Post to /rpc via $axios DIRECTLY, not $rpcRequest. $rpcRequest's axios
       // interceptor pops GL's global "Unknown error" banner on any 500 or
@@ -132,6 +146,7 @@ module.exports = (function () {
       fetchHistory: function (opts) {
         opts = opts || {};
         var self = this;
+        if (self.stopped) return;
         if (typeof window === "undefined" || !window.$axios) { self.loading = false; return; }
         // One fetch at a time. On a slow load the 10s poll would otherwise fire
         // before it settles and (with a stale lastT) re-fetch + concat overlapping
@@ -152,6 +167,7 @@ module.exports = (function () {
         var params = incremental ? { since: Math.floor(opts.since) } : { window_ms: winMs };
         this.rpcSilent("get_history", params)
           .then(function (res) {
+            if (self.stopped) return;
             self.fetching = false;
             if (res) {
               var ns = res.samples || [], ne = res.events || [];
@@ -175,12 +191,14 @@ module.exports = (function () {
             self.drainPending();
           })
           .catch(function (e) {
+            if (self.stopped) return;
             self.fetching = false;
             self.err = (e && (e.type || e.message)) || "couldn't load history"; self.loading = false;
             self.drainPending();
           });
       },
       drainPending: function () {
+        if (this.stopped) return;
         if (this.pendingWindow == null) return;
         var w = this.pendingWindow; this.pendingWindow = null;
         this.fetchHistory({ window: w });

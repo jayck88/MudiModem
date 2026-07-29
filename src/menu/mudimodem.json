@@ -1,7 +1,9 @@
 {
     "index": 15,
     "view": "mudimodem",
-    "title": "Modem",
+    "title": {
+        "translate": "mudimodem.menu"
+    },
     "icon": "modem",
     "level": 1,
     "global_sockets": [

@@ -11,7 +11,8 @@
 # Stdlib only (Python 3.11 on the box); no pip. Managed by procd
 # (/etc/init.d/mudimodem-collectd), respawned on crash.
 #
-# Env overrides (tests): MUDIMODEM_HIST (dir), MUDIMODEM_POLL (seconds).
+# Env overrides (tests): MUDIMODEM_HIST (dir), MUDIMODEM_POLL (seconds),
+# and the MUDIMODEM_BAT_* paths below.
 
 import json
 import os
@@ -28,6 +29,23 @@ SAMPLE_MAX_LINE = 22000                 # 24h at 4s ≈ 21.6k; hard backstop abo
 TRIM_EVERY      = 30                     # ~2 min at 4 s
 EVENT_TRIM_EVERY = 360                   # ~1 h
 CLIENT_SEND_TIMEOUT = float(os.environ.get("MUDIMODEM_SEND_TIMEOUT", "5"))
+BAT_BASE = os.environ.get("MUDIMODEM_BAT_BASE",
+                          "/sys/class/power_supply/cw221X-bat")
+CHARGER_BASE = os.environ.get("MUDIMODEM_CHARGER_BASE",
+                              "/sys/class/power_supply/charger")
+PUMP_CHARGE_EN = os.environ.get(
+    "MUDIMODEM_PUMP_CHARGE_EN",
+    "/sys/class/power_supply/sgm41600-standalone/device/sgm41600/charge_en")
+BUCK_VREG = os.environ.get(
+    "MUDIMODEM_BUCK_VREG",
+    "/sys/class/power_supply/charger/device/sgm41542s/vreg")
+BATTLIMIT_PID = os.environ.get("MUDIMODEM_BATTLIMIT_PID",
+                               "/tmp/glbattlimit.pid")
+
+# glbattlimit's calibrated CW221X gauge -> GL GUI conversion. Keep this in
+# lock-step with that script so the chart and charge-limit card never disagree.
+GUI_M = 13867
+GUI_B = 189300
 
 
 def now_ms():
@@ -122,10 +140,10 @@ class Broadcaster:
                 c.close()
             except OSError:
                 pass
-        try:
-            os.unlink(self.path)
-        except OSError:
-            pass
+        # Deliberately leave the pathname in place. start() removes a stale
+        # pathname before binding. During a procd restart the replacement can
+        # bind before the old process reaches close(); unlinking here would then
+        # remove the *new* listener's pathname and strand every future client.
 
 
 def ubus_call(obj, method):
@@ -148,6 +166,84 @@ def _num(v):
     except (ValueError, TypeError):
         return None
     return int(f) if f == int(f) else f
+
+
+def gauge_to_gui(gauge):
+    """Convert the CW221X raw gauge percentage to GL's displayed percentage."""
+    gauge = _num(gauge)
+    if gauge is None:
+        return None
+    gui = int((gauge * GUI_M - GUI_B + 5000) // 10000)
+    return max(0, min(100, gui))
+
+
+def _read_num(path):
+    """Read one numeric sysfs value, returning None when a node is absent."""
+    try:
+        with open(path) as f:
+            return _num(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _pid_alive(path):
+    """True only when the battlimit pidfile names a currently running process."""
+    pid = _read_num(path)
+    if pid is None:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def build_battery_sample(capacity, voltage_uv, current_ma, temp_tenths,
+                         charger_online=None, charge_en=None, vreg_uv=None,
+                         limit_active=False):
+    """Pure unit-normalisation for the GL-E5800 battery history fields."""
+    gauge = _num(capacity)
+    voltage = _num(voltage_uv)
+    current = _num(current_ma)
+    temp = _num(temp_tenths)
+    online = _num(charger_online)
+    pump = _num(charge_en)
+    vreg = _num(vreg_uv)
+    out = {}
+    if gauge is not None:
+        out["bat_capacity_gauge"] = gauge
+        out["bat_capacity_gui"] = gauge_to_gui(gauge)
+    if voltage is not None:
+        out["bat_voltage_mv"] = round(voltage / 1000.0, 1)
+    if current is not None:
+        # The E5800's cw221X current_now node reports mA (unlike many Linux
+        # power_supply drivers that use µA). This was verified on GL 4.8.5.
+        out["bat_current_ma"] = current
+    if temp is not None:
+        out["bat_temp_c"] = round(temp / 10.0, 1)
+    if online is not None:
+        out["bat_charger_online"] = 1 if online else 0
+    if pump is not None:
+        out["bat_charge_en"] = pump
+    if vreg is not None:
+        out["bat_vreg_uv"] = vreg
+    out["bat_limit_active"] = 1 if limit_active else 0
+    return out
+
+
+def read_battery_sample():
+    """Best-effort snapshot. Missing nodes omit only their own fields."""
+    values = (
+        _read_num(os.path.join(BAT_BASE, "capacity")),
+        _read_num(os.path.join(BAT_BASE, "voltage_now")),
+        _read_num(os.path.join(BAT_BASE, "current_now")),
+        _read_num(os.path.join(BAT_BASE, "temp")),
+        _read_num(os.path.join(CHARGER_BASE, "online")),
+        _read_num(PUMP_CHARGE_EN),
+        _read_num(BUCK_VREG))
+    if all(v is None for v in values):
+        return {}
+    return build_battery_sample(*values, _pid_alive(BATTLIMIT_PID))
 
 
 def build_sample(modem, net, sims, t=None):
@@ -192,11 +288,20 @@ def build_sample(modem, net, sims, t=None):
 
 def collect_sample():
     modem = ubus_call("cellular.modem", "status")
-    if not modem:
-        return None
-    return build_sample(modem,
-                        ubus_call("cellular.network", "info"),
-                        ubus_call("cellular.sim", "status"))
+    sample = None
+    if modem:
+        sample = build_sample(modem,
+                              ubus_call("cellular.network", "info"),
+                              ubus_call("cellular.sim", "status"))
+    battery = read_battery_sample()
+    # Battery history must continue through a temporary modem outage. Conversely,
+    # preserve the old behaviour on unsupported devices where neither source is
+    # available.
+    if sample is None and battery:
+        sample = {"t": now_ms()}
+    if sample is not None:
+        sample.update(battery)
+    return sample
 
 
 def trim(path, max_age_ms, max_lines, ref_ms=None):

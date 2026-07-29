@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "..", "src", "sbin", "mudimodem-collectd")
@@ -61,6 +62,41 @@ class BuildSample(unittest.TestCase):
         self.assertIsNone(collectd.build_sample({}, NET, SIMS))
 
 
+class BatterySample(unittest.TestCase):
+    def test_e5800_units_and_gui_conversion(self):
+        s = collectd.build_battery_sample(
+            71, 4033000, -398, 340, 1, 0, 3900000, True)
+        self.assertEqual(s["bat_capacity_gauge"], 71)
+        self.assertEqual(s["bat_capacity_gui"], 80)
+        self.assertEqual(s["bat_voltage_mv"], 4033)
+        self.assertEqual(s["bat_current_ma"], -398)
+        self.assertEqual(s["bat_temp_c"], 34)
+        self.assertEqual(s["bat_charger_online"], 1)
+        self.assertEqual(s["bat_charge_en"], 0)
+        self.assertEqual(s["bat_vreg_uv"], 3900000)
+        self.assertEqual(s["bat_limit_active"], 1)
+
+    def test_missing_nodes_are_tolerated(self):
+        s = collectd.build_battery_sample(
+            50, None, None, None, None, None, None, False)
+        self.assertEqual(s["bat_capacity_gui"], collectd.gauge_to_gui(50))
+        self.assertNotIn("bat_voltage_mv", s)
+        self.assertEqual(s["bat_limit_active"], 0)
+
+    def test_battery_survives_modem_outage(self):
+        old_ubus = collectd.ubus_call
+        old_battery = collectd.read_battery_sample
+        try:
+            collectd.ubus_call = lambda *_a: None
+            collectd.read_battery_sample = lambda: {"bat_capacity_gui": 80}
+            s = collectd.collect_sample()
+            self.assertEqual(s["bat_capacity_gui"], 80)
+            self.assertIn("t", s)
+        finally:
+            collectd.ubus_call = old_ubus
+            collectd.read_battery_sample = old_battery
+
+
 class Trim(unittest.TestCase):
     def _write(self, path, ts):
         with open(path, "w") as f:
@@ -94,6 +130,19 @@ class Trim(unittest.TestCase):
             kept = [json.loads(l)["t"] for l in open(p)]
             self.assertEqual(kept, [9000, 9500])
             collectd.trim(os.path.join(d, "absent.jsonl"), 5000, 100)  # no raise
+
+
+class BroadcasterLifecycle(unittest.TestCase):
+    def test_old_process_close_cannot_unlink_replacement_socket(self):
+        class FakeServer:
+            def close(self):
+                pass
+
+        bc = collectd.Broadcaster("/tmp/replacement-owned.sock")
+        bc._srv = FakeServer()
+        with mock.patch.object(collectd.os, "unlink") as unlink:
+            bc.close()
+        unlink.assert_not_called()
 
 
 if __name__ == "__main__":

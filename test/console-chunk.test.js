@@ -217,6 +217,26 @@ test('library rail renders categories, titles, risk badges; search filters', () 
   assert.doesNotMatch(txt, /Serving cell details/, 'search filters the rail');
 });
 
+test('library search also matches the translated Chinese title', () => {
+  const c = loadChunk();
+  const vm = makeVm(c, {});
+  vm.lib = LIB;
+  const saved = global.window;
+  try {
+    global.window = {
+      MudiModemI18n: {
+        t(value) {
+          return value === 'Set the 5G SA allowlist' ? '设置 5G SA 允许列表' : value;
+        }
+      }
+    };
+    vm.q = '允许列表';
+    assert.deepStrictEqual(vm.entries.map((e) => e.id), ['quectel.nr5g-band-set']);
+  } finally {
+    global.window = saved;
+  }
+});
+
 test('detail card: unverified renders "nobody yet", never hides', () => {
   const c = loadChunk();
   const vm = makeVm(c, {});

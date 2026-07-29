@@ -27,8 +27,14 @@ BUS = "cpu"
 _MISS = object()
 _FLASH = b'\xff\x07' * (W * H)                            # full-screen cyan (RGB565 0x07FF) toggle flash
 
-MUDI_VERSION = "0.1"
+MUDI_VERSION = "0.2"
 BL_DIR = "/sys/class/backlight/soc:backlight"            # brightness (20..120) + bl_power (0 on / 1 off)
+SPEEDTEST_BIN = os.environ.get("MUDIMODEM_SPEEDTEST_BIN",
+                               "/usr/lib/mudimodem/mudimodem-speedtest.py")
+SPEEDTEST_STATUS = os.environ.get("MUDIMODEM_ST_STATUS",
+                                  "/tmp/mudimodem/speedtest-status.json")
+SPEEDTEST_HIST = os.environ.get("MUDIMODEM_ST_HIST",
+                                "/etc/mudimodem/speedtests.jsonl")
 # Full band lists backed up from the modem before the n71 lock (verified 2026-07-15) — used to
 # RESTORE when band lock is turned off.
 NR5G_BANDS_ALL = "2:5:7:12:13:14:25:26:29:30:38:41:48:66:70:71:77:78"
@@ -38,11 +44,21 @@ MODE_AT = {"auto": "AUTO", "5g": "NR5G", "lte": "LTE"}   # net_mode value -> AT+
 
 # ───────────────────────── Theme ─────────────────────────
 _ON_DEV = os.path.isdir("/etc/gl_screen/language/ttf")
-_FD   = "/etc/gl_screen/language/ttf/" if _ON_DEV else "/usr/share/fonts/truetype/dejavu/"
-_BOLD = "default_bold.ttf" if _ON_DEV else "DejaVuSans-Bold.ttf"
-_MED  = "default_medium.ttf" if _ON_DEV else "DejaVuSans.ttf"
-_MONO = "default_mono_medium.ttf" if _ON_DEV else "DejaVuSansMono.ttf"
-def _load(name, sizes): return {s: ImageFont.truetype(_FD+name, s) for s in sizes}
+_FD   = ("/etc/gl_screen/language/ttf/" if _ON_DEV else
+         os.environ.get("MUDI_FONT_DIR", "/usr/share/fonts/truetype/dejavu/"))
+def _device_font(base):
+    """Prefer tutugreen's IBM Plex Sans SC GL-screen language-pack fonts when
+       installed; fall back to the stock Latin fonts on an untouched router."""
+    zh = base[:-4] + "_tutu_zh-cn.ttf"
+    return zh if os.path.isfile(os.path.join(_FD, zh)) else base
+_BOLD = (_device_font("default_bold.ttf") if _ON_DEV else
+         os.environ.get("MUDI_FONT_BOLD", "DejaVuSans-Bold.ttf"))
+_MED  = (_device_font("default_medium.ttf") if _ON_DEV else
+         os.environ.get("MUDI_FONT_MED", "DejaVuSans.ttf"))
+_MONO = (_device_font("default_mono_medium.ttf") if _ON_DEV else
+         os.environ.get("MUDI_FONT_MONO", "DejaVuSansMono.ttf"))
+def _load(name, sizes):
+    return {s: ImageFont.truetype(os.path.join(_FD, name), s) for s in sizes}
 
 class Theme:
     BG=(8,10,14); CYAN=(0,214,214); DIM=(120,130,145); GRID=(28,34,44)
@@ -82,22 +98,33 @@ class DataSource:
             sleep = self._count == 0
         if sleep: self._stop.set()                     # 1 -> 0: stop polling
 
-    def _emit(self, key, value):
+    def _emit(self, key, value, force=False):
         with self._lock:
-            if self._last.get(key, _MISS) == value: return   # dedup: notify only on change
+            # Text/status subscribers only need changes, but graph series need
+            # every timed sample: a stable -105 dBm is still a real point on a
+            # time axis.  Without force, a flat signal could leave a new page
+            # with one point (and therefore no line) for tens of seconds.
+            if not force and self._last.get(key, _MISS) == value: return
             self._last[key] = value; cbs = list(self._subs.get(key, []))
         for cb in cbs: cb(value)
 
     def _wake(self):
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name=self.name, daemon=True)
+        # Never clear and reuse the previous runner's Event.  A quick
+        # page-away/page-back can happen before that thread observes the stop;
+        # clearing the shared Event would revive it and start a second poller.
+        # Give every generation its own permanent stop token instead.
+        self._stop = threading.Event()
+        stop = self._stop
+        self._thread = threading.Thread(target=self._run, args=(stop,),
+                                        name=self.name, daemon=True)
         self._thread.start()
 
-    def _run(self):
-        while not self._stop.is_set():
+    def _run(self, stop=None):
+        stop = stop or self._stop
+        while not stop.is_set():
             try: self.poll()
             except Exception as e: self._emit(self.name + ".err", str(e)[:40])
-            if self._stop.wait(self.cadence): return
+            if stop.wait(self.cadence): return
 
     def poll(self): raise NotImplementedError
 
@@ -161,28 +188,35 @@ class CellularSource(DataSource):
                 "sim.carrier","sim.slot")
     cadence = 4.0; name = "cellular"
     SOCK = os.environ.get("MUDIMODEM_SOCK", "/tmp/mudimodem/collectd.sock")
+    LATEST = os.environ.get("MUDIMODEM_LATEST", "/tmp/mudimodem/latest.json")
 
-    def __init__(self, sock=None):
+    def __init__(self, sock=None, latest=None):
         super().__init__()
         if sock: self.SOCK = sock
+        self.latest_path = latest or self.LATEST
 
-    def _run(self):
+    def _run(self, stop=None):
+        stop = stop or self._stop
         # Subscriber-gated socket reader (replaces the timer-poll). collectd is
         # the single modem reader now; we consume its push over a Unix socket and
         # do zero ubus/AT work. Reconnects if collectd restarts. _stop is set the
         # moment the last subscriber leaves (DataSource.unsubscribe), so a 1s recv
         # timeout keeps teardown snappy.
-        while not self._stop.is_set():
+        while not stop.is_set():
             try:
                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 s.settimeout(1.0)
                 s.connect(self.SOCK)
             except OSError:
-                if self._stop.wait(2.0): return          # collectd not up; retry
+                # A collectd restart can briefly leave the socket unavailable.
+                # The atomically-written latest file still contains a valid
+                # sample, so keep the page populated while reconnecting.
+                self._replay_latest()
+                if stop.wait(2.0): return                # collectd not up; retry
                 continue
             buf = b""
             try:
-                while not self._stop.is_set():
+                while not stop.is_set():
                     try:
                         chunk = s.recv(4096)
                     except socket.timeout:
@@ -198,7 +232,7 @@ class CellularSource(DataSource):
             finally:
                 try: s.close()
                 except OSError: pass
-            if self._stop.wait(1.0): return               # backoff before retry
+            if stop.wait(1.0): return                    # backoff before retry
 
     def _on_line(self, raw):
         try:
@@ -208,9 +242,19 @@ class CellularSource(DataSource):
         if isinstance(d, dict):
             self._emit_sample(d)
 
+    def _replay_latest(self):
+        try:
+            with open(self.latest_path) as f:
+                sample = json.load(f)
+            if isinstance(sample, dict):
+                self._emit_sample(sample)
+        except (OSError, ValueError):
+            pass
+
     def _emit_sample(self, ci):
         arfcn = int(ci.get("tx_channel") or 0)
-        if ci.get("rsrp") is not None: self._emit("signal.rsrp", int(ci["rsrp"]))
+        if ci.get("rsrp") is not None:
+            self._emit("signal.rsrp", int(ci["rsrp"]), force=True)
         if ci.get("rsrq") is not None: self._emit("signal.rsrq", "%s dB" % ci["rsrq"])
         if ci.get("sinr") is not None: self._emit("signal.sinr", "%s dB" % ci["sinr"])
         self._emit("signal.level", int(ci.get("rsrp_level") or 0))
@@ -231,22 +275,36 @@ class WifiSource(DataSource):
     cadence = 4.0; name = "wifi"
 
     def poll(self):
-        up = ap = None
+        uplinks = []
+        access_points = []
         for dv in _ubus("iwinfo", "devices", {}).get("devices", []):
             info = _ubus("iwinfo", "info", {"device": dv})
-            if info.get("mode") == "Client" and up is None: up = info
-            elif info.get("mode") == "Master" and ap is None: ap = info
+            if info.get("mode") == "Client":
+                uplinks.append(info)
+            elif info.get("mode") == "Master":
+                access_points.append(info)
+        # A repeater uplink is a real received link and takes precedence. In
+        # normal router/AP mode there is no Client interface, so use the main
+        # AP radio instead of leaving most of the page blank. Prefer 5 GHz when
+        # both 2.4 and 5 GHz APs are active.
+        up = uplinks[0] if uplinks else None
+        ap = max(access_points, key=lambda x: int(x.get("frequency") or 0),
+                 default=None)
+        link = up or ap
         self._emit("wifi.mode", "RPT" if up else "AP")
-        if up:
-            q, qm = up.get("quality", 0), (up.get("quality_max") or 70)
-            self._emit("wifi.signal", up.get("signal"))
+        if link:
+            q, qm = link.get("quality", 0) or 0, (link.get("quality_max") or 70)
+            signal_dbm = link.get("signal")
+            self._emit("wifi.signal", signal_dbm if signal_dbm is not None else 0,
+                       force=True)
             self._emit("wifi.level", round(q / qm * 5))
-            self._emit("wifi.ssid", _san(up.get("ssid")))
-            self._emit("wifi.band", "5 GHz" if up.get("frequency", 0) > 3000 else "2.4 GHz")
-            self._emit("wifi.rate", "%d M" % round(up.get("bitrate", 0) / 1000))
-            self._emit("wifi.chan", up.get("channel"))
-            self._emit("wifi.freq", "%d MHz" % up.get("frequency", 0))
-            self._emit("wifi.width", up.get("htmode", "—"))
+            self._emit("wifi.ssid", _san(link.get("ssid")))
+            freq = int(link.get("frequency") or 0)
+            self._emit("wifi.band", "5 GHz" if freq > 3000 else "2.4 GHz")
+            self._emit("wifi.rate", "%d M" % round(float(link.get("bitrate") or 0) / 1000))
+            self._emit("wifi.chan", link.get("channel") or "—")
+            self._emit("wifi.freq", "%d MHz" % freq if freq else "—")
+            self._emit("wifi.width", link.get("htmode") or "—")
         self._emit("wifi.ap", _san(ap.get("ssid")) if ap else "—")
         cl = _ubus("gl-clients", "list", {}).get("clients", {})
         self._emit("wifi.clients", sum(1 for c in cl.values() if c.get("online")))
@@ -270,7 +328,8 @@ class SystemSource(DataSource):
                  if t and t.lstrip("-").isdigit()]
         if temps: self._emit("sys.cputemp", "%d°C" % (max(temps) // 1000))
         info = _ubus("system", "info", {})
-        self._emit("sys.load", round(info.get("load", [0])[0] / 65536.0, 2))
+        self._emit("sys.load", round(info.get("load", [0])[0] / 65536.0, 2),
+                   force=True)
         mem = info.get("memory", {}); tot = mem.get("total", 1); avail = mem.get("available", 0)
         self._emit("sys.ram", "%d%%" % int((tot - avail) / tot * 100))
         self._emit("sys.free", "%d MB" % (avail // 1048576))
@@ -302,11 +361,83 @@ class EthernetSource(DataSource):
         if self._prev:
             dt = (now - self._pt) or 1
             rxk = int((rx - self._prev[0]) / dt / 1024); txk = int((tx - self._prev[1]) / dt / 1024)
-            self._emit("eth.rxn", max(0, rxk))
+            self._emit("eth.rxn", max(0, rxk), force=True)
             self._emit("eth.rx", "%d KB/s" % max(0, rxk)); self._emit("eth.tx", "%d KB/s" % max(0, txk))
         self._prev = (rx, tx); self._pt = now
         cl = _ubus("gl-clients", "list", {}).get("clients", {})
         self._emit("eth.clients", sum(1 for c in cl.values() if c.get("online")))
+
+class SpeedtestSource(DataSource):
+    """Read the existing web speed-test status/result files only while its LCD
+       page is visible. Starting a test reuses the same runner and lock as the
+       web page, so the two surfaces cannot run competing transfers."""
+    provides = ("speed.running", "speed.phase", "speed.error",
+                "speed.down", "speed.up", "speed.latency", "speed.jitter")
+    cadence = 0.8; name = "speedtest"
+
+    def __init__(self, status_path=None, hist_path=None, speedtest_bin=None):
+        super().__init__()
+        self.status_path = status_path or SPEEDTEST_STATUS
+        self.hist_path = hist_path or SPEEDTEST_HIST
+        self.speedtest_bin = speedtest_bin or SPEEDTEST_BIN
+        self._history_stamp = None
+        self._history_result = None
+
+    @staticmethod
+    def _json(path):
+        try:
+            with open(path) as f:
+                obj = json.load(f)
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            return {}
+
+    def _last_history(self):
+        try:
+            stamp = os.stat(self.hist_path).st_mtime_ns
+            if stamp == self._history_stamp: return self._history_result
+            with open(self.hist_path) as f:
+                lines = [line for line in f if line.strip()]
+            obj = json.loads(lines[-1]) if lines else None
+            self._history_stamp = stamp
+            self._history_result = obj if isinstance(obj, dict) else None
+        except Exception:
+            self._history_stamp = None; self._history_result = None
+        return self._history_result
+
+    def poll(self):
+        st = self._json(self.status_path)
+        running = bool(st.get("running"))
+        phase = st.get("phase") or ("idle" if not running else "starting")
+        result = st.get("result") if isinstance(st.get("result"), dict) else None
+        if result is None and not running: result = self._last_history()
+        self._emit("speed.running", running)
+        self._emit("speed.phase", phase)
+        self._emit("speed.error", st.get("message") if phase == "error" else "")
+        for key, field in (("speed.down", "down_mbps"), ("speed.up", "up_mbps"),
+                           ("speed.latency", "latency_ms"), ("speed.jitter", "jitter_ms")):
+            self._emit(key, result.get(field) if result else None)
+
+    def start(self):
+        st = self._json(self.status_path)
+        if st.get("running"): return False
+        try:
+            subprocess.Popen(
+                ["python3", self.speedtest_bin, "--trigger", "manual",
+                 "--iface", "cellular"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+        except Exception as e:
+            self._emit("speed.running", False)
+            self._emit("speed.phase", "error")
+            self._emit("speed.error", str(e)[:60])
+            return False
+        self._emit("speed.running", True)
+        self._emit("speed.phase", "starting")
+        self._emit("speed.error", "")
+        for key in ("speed.down", "speed.up", "speed.latency", "speed.jitter"):
+            self._emit(key, None)
+        return True
 
 
 # ───────────────────────── Widgets (parameterized by bus keys) ─────────────────────────
@@ -624,8 +755,9 @@ class ActionRow(Row):
 # ───────────────────────── Modal overlays ─────────────────────────
 class Confirm:
     """message + Cancel / OK. Captures all touches; closes itself on either button."""
-    def __init__(self, app, msg, on_ok):
+    def __init__(self, app, msg, on_ok, cancel_label="Cancel", ok_label="OK"):
         self.app = app; self.msg = msg; self.on_ok = on_ok
+        self.cancel_label = cancel_label; self.ok_label = ok_label
         self.cancel = (30, 190, W/2-4, 220); self.ok = (W/2+4, 190, W-30, 220)
     def _in(self, r, x, y): return r[0] <= x <= r[2] and r[1] <= y <= r[3]
     def on_touch(self, x, y):
@@ -639,9 +771,11 @@ class Confirm:
         for ln in textwrap.wrap(self.msg, 24):
             ctext(d, W/2, yy, ln, th.mono[12], th.INK); yy += 18
         d.rounded_rectangle(self.cancel, radius=8, fill=th.BTN, outline=th.BTN_BD)
-        ctext(d, (self.cancel[0]+self.cancel[2])/2, self.cancel[1]+8, "Cancel", th.bold[12], th.DIM)
+        ctext(d, (self.cancel[0]+self.cancel[2])/2, self.cancel[1]+8,
+              self.cancel_label, th.bold[12], th.DIM)
         d.rounded_rectangle(self.ok, radius=8, fill=th.BTN, outline=th.CYAN)
-        ctext(d, (self.ok[0]+self.ok[2])/2, self.ok[1]+8, "OK", th.bold[12], th.CYAN)
+        ctext(d, (self.ok[0]+self.ok[2])/2, self.ok[1]+8,
+              self.ok_label, th.bold[12], th.CYAN)
 
 class About:
     """read-only info panel with a single Close button."""
@@ -806,9 +940,77 @@ class EthernetPage(MetricPage):
     PANEL  = ("LAN", "IP", "eth.ip",
               [("PORT", "eth.port"), ("CLIENTS", "eth.clients"), ("PROTO", "eth.proto")])
 
+class SpeedtestPanel(Widget):
+    KEYS = ("speed.running", "speed.phase", "speed.error", "speed.down",
+            "speed.up", "speed.latency", "speed.jitter")
+    BUTTON = (28, 246, W-28, 286)
+    PHASES = {"starting": "正在准备…", "download": "正在测试下载…",
+              "upload": "正在测试上传…", "latency": "正在测试延迟…",
+              "done": "测速完成", "error": "测速失败", "idle": "准备就绪"}
+
+    def __init__(self, app):
+        super().__init__(app); self.vals = {}
+
+    def wire(self):
+        for key in self.KEYS:
+            self._sub(key, (lambda k: (lambda v: self.vals.__setitem__(k, v)))(key))
+
+    @staticmethod
+    def _num(value, digits=1):
+        try: return ("%.*f" % (digits, float(value))).rstrip("0").rstrip(".")
+        except Exception: return "—"
+
+    def running(self): return bool(self.vals.get("speed.running"))
+
+    def on_touch(self, x, y):
+        x0, y0, x1, y1 = self.BUTTON
+        if not (x0 <= x <= x1 and y0 <= y <= y1): return False
+        if self.running(): return True
+        self.app.open_modal(Confirm(
+            self.app, "约使用 22 MB 流量，开始测速？",
+            self.app.start_speedtest, cancel_label="取消", ok_label="开始"))
+        return True
+
+    def draw(self, d, th):
+        running = self.running()
+        phase = self.vals.get("speed.phase") or "idle"
+        error = str(self.vals.get("speed.error") or "")
+        status = self.PHASES.get(phase, "测速中…" if running else "准备就绪")
+        if error: status = error[:28]
+        ctext(d, W/2, 34, status, th.mono[11], th.CYAN if running else th.DIM)
+
+        ctext(d, W/2, 57, "下载", th.bold[12], th.DIM)
+        ctext(d, W/2, 77, self._num(self.vals.get("speed.down")), th.mono[32], th.INK)
+        ctext(d, W/2, 113, "Mbps", th.mono[10], th.CYAN)
+
+        cards = [
+            (8, 136, 78, 206, "上传", self._num(self.vals.get("speed.up")), "Mbps"),
+            (85, 136, 155, 206, "延迟", self._num(self.vals.get("speed.latency")), "ms"),
+            (162, 136, 232, 206, "抖动", self._num(self.vals.get("speed.jitter")), "ms")
+        ]
+        for x0, y0, x1, y1, label, value, unit in cards:
+            d.rounded_rectangle((x0, y0, x1, y1), radius=8,
+                                fill=th.PANEL, outline=th.GRID)
+            ctext(d, (x0+x1)/2, y0+8, label, th.mono[10], th.DIM)
+            ctext(d, (x0+x1)/2, y0+27, value, th.mono[15], th.INK)
+            ctext(d, (x0+x1)/2, y0+48, unit, th.mono[9], th.CYAN)
+
+        label = "测速中，请稍候" if running else ("重新测速" if
+                self.vals.get("speed.down") is not None else "开始测速")
+        d.rounded_rectangle(self.BUTTON, radius=11, fill=th.BTN,
+                            outline=th.DIM if running else th.CYAN, width=1)
+        ctext(d, W/2, self.BUTTON[1]+11, label, th.bold[12],
+              th.DIM if running else th.CYAN)
+
+class SpeedtestPage(Page):
+    title = "Speedtest"
+    def build(self):
+        self.add(Banner(self.app, "网络测速"))
+        self.panel = self.add(SpeedtestPanel(self.app))
+
 class SettingsPage(ScrollPage):
     title = "Settings"
-    PAGE_NAMES = ("Signal", "WiFi", "System", "Eth")
+    PAGE_NAMES = ("Signal", "Speedtest", "WiFi", "System", "Ethernet")
     # Single source of truth for the stepper: insertion order IS the stepper order, keys are the
     # stored uci values (seconds), values are the labels. "0" = never blank (_idle_expired gates
     # on `to > 0`), and it sits last so [+] walks up to "no timeout".
@@ -824,7 +1026,7 @@ class SettingsPage(ScrollPage):
             ToggleRow(a, "Awake on charge", "stay_awake_charging"),
             StepperRow(a, "Graph style", "graph_style", list(GAUGE_STYLES),
                        fmt=lambda v: GAUGE_STYLES[v].LABEL, wrap=True),
-            StepperRow(a, "Default page", "default_page", ["0", "1", "2", "3"],
+            StepperRow(a, "Default page", "default_page", ["0", "1", "2", "3", "4"],
                        fmt=lambda v: self.PAGE_NAMES[int(v)], wrap=True),
             ToggleRow(a, "Lock band n71", "band_lock", confirm=True,
                       msg_on="Lock modem to band n71?", msg_off="Restore all NR bands?"),
@@ -885,6 +1087,7 @@ class App:
         self.wake = threading.Event(); self.stop = threading.Event()
         self.sources = sources
         self.registry = {k: s for s in sources for k in s.provides}
+        self.speedtest_source = next((s for s in sources if isinstance(s, SpeedtestSource)), None)
         self.pages = []; self.idx = 0; self.current = None; self.theme = Theme
         self.service = False                              # True when launched by the procd service
         self.paused = False                               # True while gl_screen owns the panel
@@ -899,6 +1102,8 @@ class App:
     def open_modal(self, m): self.modal = m; self.wake.set()
     def close_modal(self): self.modal = None; self.wake.set()
     def request_toggle(self): self._toggle_req.set()      # menu path to the stock-UI toggle
+    def start_speedtest(self):
+        return self.speedtest_source.start() if self.speedtest_source else False
 
     # ---- settings effects ----
     def gauge_cls(self):                                 # selected hero style; junk value -> Hero
@@ -1160,7 +1365,9 @@ MOCK_DATA = {"sim.carrier":"T-Mobile","sim.slot":"1","net.mode":"NR5G-SA",
              "sys.uptime":"5d 1h",
              "eth.speed":"DOWN","eth.level":0,"eth.link":"DOWN","eth.port":"eth0",
              "eth.ip":"192.168.8.1","eth.rx":"0 KB/s","eth.tx":"0 KB/s","eth.rxn":0,
-             "eth.clients":0,"eth.proto":"static"}
+             "eth.clients":0,"eth.proto":"static",
+             "speed.running":False,"speed.phase":"done","speed.error":"",
+             "speed.down":128.6,"speed.up":18.4,"speed.latency":31.2,"speed.jitter":5.1}
 
 
 class MockApp(App):
@@ -1182,7 +1389,7 @@ def _mock(which, style="hero", outdir="/tmp"):
     a = MockApp()
     a.settings.vals["graph_style"] = style
     page = {"wifi": WifiPage, "system": SystemPage, "eth": EthernetPage,
-            "settings": SettingsPage}.get(which, SignalPage)(a)
+            "settings": SettingsPage, "speedtest": SpeedtestPage}.get(which, SignalPage)(a)
     a.pages = [page]; page.wire()
     for _ in range(40): page.animate()
     import math                                          # synthetic history so graphs render
@@ -1205,21 +1412,25 @@ def _mock(which, style="hero", outdir="/tmp"):
     return page
 
 def lcd_pages(app):
-    # For now the front panel shows ONLY the cellular status page. The other page
-    # classes (WifiPage/SystemPage/EthernetPage/SettingsPage) stay defined but are
-    # not mounted — brightness/timeout/default-page live in the admin LCD tab, and
-    # a long-press still toggles back to gl_screen (mudi-watch).
-    return [SignalPage(app)]
+    # Every option exposed by the web/default-page control is a real mounted
+    # page, in this exact swipe order.
+    return [SignalPage(app), SpeedtestPage(app), WifiPage(app),
+            SystemPage(app), EthernetPage(app)]
 
 def main():
     if "--mock" in sys.argv:
-        which = next((w for w in ("wifi", "system", "eth", "settings") if w in sys.argv), "signal")
+        which = next((w for w in ("wifi", "system", "eth", "settings", "speedtest")
+                      if w in sys.argv), "signal")
         style = next((s for s in GAUGE_STYLES if s in sys.argv), "hero")
         _mock(which, style); return
     dur = next((float(a) for a in sys.argv[1:] if a.replace(".", "").isdigit()), None)
-    app = App([CellularSource(), WifiSource(), SystemSource(), EthernetSource()])
+    app = App([CellularSource(), WifiSource(), SystemSource(), EthernetSource(),
+               SpeedtestSource()])
     app.service = "--service" in sys.argv
-    app.run(lcd_pages(app), start=0, duration=dur)
+    pages = lcd_pages(app)
+    try: start = max(0, min(len(pages)-1, int(app.settings.get("default_page") or 0)))
+    except Exception: start = 0
+    app.run(pages, start=start, duration=dur)
 
 if __name__ == "__main__":
     main()

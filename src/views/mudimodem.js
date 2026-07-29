@@ -66,6 +66,7 @@ module.exports = {
       lockError: "",
       lockBusy: false,      // a lock/unlock RPC in flight
       lockVerifying: false, // set_cell_lock dropped mid-flight; probing get_lock
+      lockVerifyTimer: null,// retry timer for the ambiguous connection-drop probe
       lockConfirm: null,    // target awaiting inline confirm ({...target,label})
       scanConfirm: false,   // explicit confirm gate before firing the disruptive scan
       // Scanned neighbour towers (Task 5 fills the scan card); pinTarget reads
@@ -125,6 +126,21 @@ module.exports = {
       battLimitBusy: false,
       battLimitErr: "",
       battLimitDraft: 80,     // local number input while editing
+      // Battery time series shares mudimodem-collectd/get_history with the RF
+      // strip. Kept separate so opening Config never disturbs that live strip.
+      battHist: [],
+      battHistWindow: 15,     // minutes: 15 / 60 / 360 / 1440
+      battHistLoading: false,
+      battHistErr: "",
+      battHistLastT: 0,
+      battHistRequestSeq: 0,   // ignores stale replies when the range changes mid-load
+      battHistNow: 0,         // router clock from get_history
+      battHistNowAt: 0,       // browser time when battHistNow arrived
+      battHistTimer: null,
+      battHover: null,        // nearest history sample under the pointer
+      battHoverKey: null,     // metric lane currently under the pointer
+      i18nRevision: 0,        // rerender direct-localized chart text on language change
+      i18nHandler: null,
       // LCD Display / MudiUI front panel (get_lcd / set_lcd)
       lcd: null,
       lcdBusy: false,
@@ -300,6 +316,7 @@ module.exports = {
       }
     },
     tab(t) {
+      if (t !== "config") this.stopBattHistory();
       if (t === "bands" && !this.bands && !this.bandsLoading) this.fetchBands();
       if (t === "lock" && !this.lockData && !this.lockLoading) this.fetchLock();
       if (t === "at" && !this.consoleComp && !this.consoleLoading) this.loadConsole();
@@ -308,6 +325,9 @@ module.exports = {
         if (!this.deviceInfo) this.fetchDeviceInfo();   // retries on every open until it succeeds
         this.checkAppVersion();   // re-check every open, per spec
         this.fetchBattLimit();    // refresh charge-limit snapshot every open
+        // Vue has already committed `tab` when this watcher runs. The equality
+        // guard also keeps direct unit-test watcher calls from leaking a timer.
+        if (this.tab === "config") this.startBattHistory();
       }
       if (t === "lcd") this.fetchLcd();
     },
@@ -322,6 +342,12 @@ module.exports = {
 
   created() { this.injectStyle(); },
   mounted() {
+    var self = this;
+    if (typeof window !== "undefined" && window.addEventListener) {
+      this.i18nHandler = function () { self.i18nRevision += 1; };
+      window.addEventListener("mudimodem-language-change", this.i18nHandler);
+    }
+    this.loadI18n();
     this.startStripPoll();   // strip history comes from the collector daemon
     if (this.tab === "tracking") this.loadTracking();
     // Load the band/lock model up front so the banner's mode + tower badges have
@@ -329,15 +355,57 @@ module.exports = {
     if (!this.bands && !this.bandsLoading) this.fetchBands();
   },
   beforeDestroy() {
-    this.clearCountdown(); this.clearSwitchState(); this.stopStripPoll();
+    // Mark teardown first: in-flight Promise continuations check this flag and
+    // must not schedule fresh work while the remaining timers are being cleared.
+    this.pollStopped = true;
+    this.clearCountdown(); this.clearSwitchState(); this.stopStripPoll(); this.stopBattHistory();
+    if (this.lockVerifyTimer) {
+      clearTimeout(this.lockVerifyTimer);
+      this.lockVerifyTimer = null;
+    }
     if (this.resetTimer) clearTimeout(this.resetTimer);
     if (this.updateConfirmTimer) clearTimeout(this.updateConfirmTimer);
     if (this.updatePollTimer) clearTimeout(this.updatePollTimer);
     if (this.verRefreshTimer) clearTimeout(this.verRefreshTimer);
-    this.pollStopped = true;
+    if (this._battHoverFrame) {
+      if (typeof window !== "undefined" && window.cancelAnimationFrame) {
+        window.cancelAnimationFrame(this._battHoverFrame);
+      } else {
+        clearTimeout(this._battHoverFrame);
+      }
+    }
+    if (typeof window !== "undefined" && this.i18nHandler) {
+      window.removeEventListener("mudimodem-language-change", this.i18nHandler);
+      this.i18nHandler = null;
+    }
   },
 
   methods: {
+    // Optional, isolated translation layer. Failure leaves the original English UI intact.
+    loadI18n() {
+      if (typeof window === "undefined" || typeof document === "undefined") return;
+      if (window.MudiModemI18n) { window.MudiModemI18n.start(); return; }
+      if (document.getElementById("mudimodem-i18n-script")) return;
+      var script = document.createElement("script");
+      script.id = "mudimodem-i18n-script";
+      script.src = "/mudimodem/i18n.js?_t=" + Date.now();
+      script.async = true;
+      document.head.appendChild(script);
+    },
+    mmText(en, zh) {
+      // Touch the revision so Vue tracks language changes for this direct
+      // component-local translation (the generic DOM translator is deliberately
+      // only a fallback for this interactive chart).
+      void this.i18nRevision;
+      var lang = "";
+      if (typeof window !== "undefined" && window.MudiModemI18n &&
+          window.MudiModemI18n.getLanguage) {
+        lang = window.MudiModemI18n.getLanguage();
+      } else if (typeof document !== "undefined") {
+        lang = (document.documentElement && document.documentElement.lang) || "";
+      }
+      return /^zh([_-]|$)/i.test(String(lang || "")) ? zh : en;
+    },
     qFromLevel(lvl) {
       return ({ 1: "poor", 2: "fair", 3: "good", 4: "excellent" })[lvl] || "none";
     },
@@ -535,10 +603,20 @@ module.exports = {
       this.lockError = "";
       this.pending = { kind: "cell", verifying: true };
       var attempts = 0, MAX = 6;
+      var schedule = function () {
+        if (self.pollStopped) return;
+        if (self.lockVerifyTimer) clearTimeout(self.lockVerifyTimer);
+        self.lockVerifyTimer = setTimeout(function () {
+          self.lockVerifyTimer = null;
+          probe();
+        }, 2500);
+      };
       var probe = function () {
+        if (self.pollStopped) return;
         attempts += 1;
         window.$rpcRequest("call", ["sid", "mudimodem", "get_lock", {}], { timeout: 15000 })
           .then(function (res) {
+            if (self.pollStopped) return;
             var lk = res && res.lock;
             var locked = (lk && lk.l4g && lk.l4g.locked) || (lk && lk.l5g && lk.l5g.locked);
             var armed = res && res.pending_kind === "cell";
@@ -548,7 +626,7 @@ module.exports = {
               self.pending = { kind: "cell", applied: applied, uncertain: true, armed: !!armed };
               self.finishVerify();
             } else if (attempts < MAX) {
-              setTimeout(probe, 2500);
+              schedule();
             } else {
               self.pending = null;
               self.lockError = "The lock request was cut off by a connection drop and no lock is set - try again.";
@@ -556,7 +634,8 @@ module.exports = {
             }
           })
           .catch(function () {
-            if (attempts < MAX) { setTimeout(probe, 2500); }
+            if (self.pollStopped) return;
+            if (attempts < MAX) { schedule(); }
             else {
               self.pending = null;
               self.lockError = "Connection dropped while locking and hasn't recovered yet - refresh once you're back to see the current lock state.";
@@ -564,7 +643,7 @@ module.exports = {
             }
           });
       };
-      setTimeout(probe, 2500);
+      schedule();
     },
     finishVerify() {
       this.lockVerifying = false;
@@ -610,6 +689,35 @@ module.exports = {
                 label: "scanned cell PCI " + row.pci, extra: row };
       if (isNR) { t.scs = Number(row.scs); t.scsAssumed = false; }
       return t;
+    },
+    // GL firmware 4.8.5 often omits `band` from LTE scan rows and returns only
+    // EARFCN in `freq`. Derive the display band from the 3GPP EARFCN ranges;
+    // locking still forwards GL's original row and does not depend on this.
+    lteBandFromEarfcn(value) {
+      var n = Number(value);
+      if (!isFinite(n)) return null;
+      var ranges = [
+        [0,599,1],[600,1199,2],[1200,1949,3],[1950,2399,4],[2400,2649,5],
+        [2750,3449,7],[3450,3799,8],[5010,5179,12],[5180,5279,13],
+        [5280,5379,14],[5730,5849,17],[5850,5999,18],[6000,6149,19],
+        [6150,6449,20],[8040,8689,25],[8690,9039,26],[9210,9659,28],
+        [9660,9769,29],[9770,9869,30],[9920,10359,32],[37750,38249,38],
+        [38250,38649,39],[38650,39649,40],[39650,41589,41],
+        [41590,43589,42],[43590,45589,43],[46790,54539,46],
+        [55240,56739,48],[66436,67335,66],[68336,68485,70],
+        [68586,68935,71]
+      ];
+      for (var i = 0; i < ranges.length; i++)
+        if (n >= ranges[i][0] && n <= ranges[i][1]) return ranges[i][2];
+      return null;
+    },
+    scanBand(row) {
+      if (row.band !== undefined && row.band !== null && row.band !== "") return Number(row.band);
+      return /5G/.test(row.network_type || "") ? null : this.lteBandFromEarfcn(row.freq);
+    },
+    validScanRsrp(row) {
+      var n = Number(row.rsrp);
+      return isFinite(n) && n < 0 && n >= -160;
     },
 
     // ---- SIM tab (Phase 4) ----
@@ -782,6 +890,555 @@ module.exports = {
           self.battLimitBusy = false;
           self.battLimitErr = (e && (e.message || e.type)) || "request failed";
         });
+    },
+    batterySamplePresent(s) {
+      return !!s && (s.bat_capacity_gui != null || s.bat_voltage_mv != null ||
+        s.bat_current_ma != null || s.bat_temp_c != null);
+    },
+    fetchBattHistory(reset) {
+      var self = this;
+      if (this.pollStopped) return Promise.resolve();
+      // Tail polls may coalesce, but a user-requested range reset must start
+      // immediately. Otherwise clicking 24 h while the initial 15 m request is
+      // in flight silently drops the 24 h backfill and leaves a mislabeled
+      // short history until the page is reopened.
+      if (this.battHistLoading && !reset) return Promise.resolve();
+      if (typeof window === "undefined" || !window.$axios) return Promise.resolve();
+      if (reset) {
+        this.battHistLastT = 0;
+        this.battHist = [];
+      }
+      var requestSeq = ++this.battHistRequestSeq;
+      var span = this.battHistWindow * 60000;
+      var params = this.battHistLastT > 0
+        ? { since: this.battHistLastT }
+        : { window_ms: span };
+      this.battHistLoading = true;
+      this.battHistErr = "";
+      return this.rpcSilent("get_history", params, 15000).then(function (res) {
+        if (requestSeq !== self.battHistRequestSeq) return;
+        self.battHistLoading = false;
+        if (self.pollStopped) return;
+        if (!res) {
+          self.battHistErr = "Could not load battery history.";
+          return;
+        }
+        var raw = res.samples || [];
+        var fresh = raw.filter(function (s) {
+          return s && s.t && self.batterySamplePresent(s);
+        });
+        self.battHistNow = res.now || Date.now();
+        self.battHistNowAt = Date.now();
+        var merged = params.since ? self.battHist.concat(fresh) : fresh;
+        var cutoff = self.battHistNow - span;
+        var visible = merged.filter(function (s) { return s.t >= cutoff; });
+        // History samples are immutable snapshots.  Keeping a 6 h / 24 h
+        // array reactive makes Vue 2 recursively observe 5,400 / 21,600
+        // objects every time the 15-second tail poll replaces the array.  On
+        // the E5800 admin page that can stall the UI for seconds.  Freeze only
+        // the container: replacing it remains reactive, while Vue can skip
+        // walking every sample.
+        self.battHist = (typeof Object.freeze === "function")
+          ? Object.freeze(visible) : visible;
+        // Advance on all samples, including modem-only samples written before
+        // this feature was installed, so incremental polling never loops.
+        if (raw.length) {
+          var newest = raw[raw.length - 1].t;
+          if (newest > self.battHistLastT) self.battHistLastT = newest;
+        }
+      }).catch(function () {
+        if (requestSeq !== self.battHistRequestSeq) return;
+        self.battHistLoading = false;
+        self.battHistErr = "Could not load battery history.";
+      });
+    },
+    setBattHistoryWindow(minutes) {
+      if (this.battHistWindow === minutes && this.battHist.length) return;
+      this.battHistWindow = minutes;
+      return this.fetchBattHistory(true);
+    },
+    startBattHistory() {
+      var self = this;
+      this.fetchBattHistory(!this.battHistLastT);
+      if (this.battHistTimer || typeof window === "undefined") return;
+      this.battHistTimer = setInterval(function () {
+        if (self.tab === "config") self.fetchBattHistory(false);
+      }, 15000);
+    },
+    stopBattHistory() {
+      if (this.battHistTimer) {
+        clearInterval(this.battHistTimer);
+        this.battHistTimer = null;
+      }
+    },
+    battHistoryEnd() {
+      if (!this.battHistNow) return Date.now();
+      return this.battHistNow + (Date.now() - this.battHistNowAt);
+    },
+    battChartBounds() {
+      var end = this.battHistoryEnd();
+      var start = end - this.battHistWindow * 60000;
+      // A selected range is a maximum, not a claim that the collector already
+      // owns that much history.  Stretch the real samples across the plot until
+      // a full window has accumulated; otherwise a new installation's first
+      // five hours occupy only the rightmost fifth of the 24-hour chart.
+      for (var i = 0; i < this.battHist.length; i++) {
+        var sample = this.battHist[i];
+        if (this.batterySamplePresent(sample) && isFinite(Number(sample.t))) {
+          if (Number(sample.t) > start) start = Number(sample.t);
+          break;
+        }
+      }
+      return { start: start, end: end };
+    },
+    battChartStartLabel() {
+      var cache = this._battChartCache;
+      var valid = cache && cache.hist === this.battHist &&
+        cache.window === this.battHistWindow && cache.now === this.battHistNow;
+      var bounds = valid ? cache : this.battChartBounds();
+      var minutes = Math.max(1, Math.round((bounds.end - bounds.start) / 60000));
+      var requested = this.battHistWindow;
+      var partial = minutes < requested - 1;
+      if (minutes < 60) {
+        return this.mmText((partial ? "~" : "") + minutes + " m ago",
+          (partial ? "约 " : "") + minutes + " 分钟前");
+      }
+      var hours = Math.max(1, Math.round(minutes / 60));
+      return this.mmText((partial ? "~" : "") + hours + " h ago",
+        (partial ? "约 " : "") + hours + " 小时前");
+    },
+    battMetricRange(key, fixedMin, fixedMax) {
+      if (fixedMin != null && fixedMax != null) return [fixedMin, fixedMax];
+      var vals = this.battHist.map(function (s) { return Number(s[key]); })
+        .filter(function (v) { return isFinite(v); });
+      if (!vals.length) return [0, 1];
+      var lo = Math.min.apply(Math, vals), hi = Math.max.apply(Math, vals);
+      if (key === "bat_current_ma") {
+        lo = Math.min(lo, 0); hi = Math.max(hi, 0);
+      }
+      // Minimum spans keep sensor noise honest: a 1 mV / 1 mA / 0.1 °C
+      // wobble must not fill the whole lane and look like a major event.
+      var minPad = key === "bat_voltage_mv" ? 50 :
+        (key === "bat_current_ma" ? 100 :
+          (key === "bat_temp_c" ? 2.5 : 10));
+      var pad = Math.max((hi - lo) * 0.12, minPad);
+      if (lo === hi) { lo -= pad; hi += pad; }
+      else { lo -= pad; hi += pad; }
+      return [lo, hi];
+    },
+    battObservedRange(key, digits, unit, scale, chartStart, chartEnd) {
+      var end = chartEnd == null ? this.battHistoryEnd() : chartEnd;
+      var start = chartStart == null ? end - this.battHistWindow * 60000 : chartStart;
+      var vals = this.battHist.filter(function (s) { return s.t >= start; })
+        .map(function (s) { return Number(s[key]); })
+        .filter(function (v) { return isFinite(v); });
+      if (!vals.length) return "—";
+      var div = scale || 1;
+      var lo = Math.min.apply(Math, vals) / div;
+      var hi = Math.max.apply(Math, vals) / div;
+      if (lo === hi) return lo.toFixed(digits) + unit;
+      return lo.toFixed(digits) + "–" + hi.toFixed(digits) + unit;
+    },
+    battChartData(key, digits, unit, scale, fixedMin, fixedMax) {
+      // Hover changes rerender this component, but the expensive chart geometry
+      // depends only on history/window. Cache it until a poll replaces battHist
+      // or the user changes range. This turns a 24h hover from ~260k sample
+      // visits per pointer frame into constant-time VNode updates.
+      var cache = this._battChartCache;
+      if (!cache || cache.hist !== this.battHist ||
+          cache.window !== this.battHistWindow ||
+          cache.now !== this.battHistNow) {
+        var bounds = this.battChartBounds();
+        cache = this._battChartCache = {
+          hist: this.battHist, window: this.battHistWindow,
+          now: this.battHistNow, metrics: {}, byKey: {},
+          end: bounds.end, start: bounds.start
+        };
+      }
+      var id = [key, digits, unit, scale || 1,
+        fixedMin == null ? "" : fixedMin,
+        fixedMax == null ? "" : fixedMax].join("|");
+      if (!cache.metrics[id]) {
+        var range = this.battMetricRange(key, fixedMin, fixedMax);
+        cache.metrics[id] = {
+          range: range,
+          observed: this.battObservedRange(key, digits, unit, scale,
+            cache.start, cache.end),
+          path: this.battMetricPath(key, range[0], range[1],
+            cache.start, cache.end)
+        };
+        cache.byKey[key] = range;
+      }
+      return cache.metrics[id];
+    },
+    battMetricPath(key, min, max, chartStart, chartEnd) {
+      var W = 900, H = 42;
+      var end = chartEnd == null ? this.battHistoryEnd() : chartEnd;
+      var start = chartStart == null ? end - this.battHistWindow * 60000 : chartStart;
+      var span = Math.max(1, end - start), yr = Math.max(0.001, max - min);
+      var d = "", drawing = false, prevT = 0;
+      var bucket = -1, bucketRows = [];
+      var emitBucket = function () {
+        if (!bucketRows.length) return;
+        // At most two points per horizontal pixel are useful.  Keep the local
+        // minimum and maximum in their original time order so brief charge or
+        // voltage spikes remain visible without sending thousands of
+        // redundant SVG commands to the browser.
+        var minRow = bucketRows[0], maxRow = bucketRows[0];
+        for (var bi = 1; bi < bucketRows.length; bi++) {
+          if (bucketRows[bi].v < minRow.v) minRow = bucketRows[bi];
+          if (bucketRows[bi].v > maxRow.v) maxRow = bucketRows[bi];
+        }
+        var rows = minRow.i <= maxRow.i ? [minRow, maxRow] : [maxRow, minRow];
+        if (rows[0].i === rows[1].i) rows.length = 1;
+        for (var ri = 0; ri < rows.length; ri++) {
+          var row = rows[ri];
+          var x = Math.max(0, Math.min(W, (row.t - start) / span * W));
+          var y = Math.max(0, Math.min(H, H - (row.v - min) / yr * H));
+          d += (drawing ? "L" : "M") + x.toFixed(1) + "," + y.toFixed(1);
+          drawing = true;
+        }
+        bucketRows = [];
+      };
+      for (var i = 0; i < this.battHist.length; i++) {
+        var p = this.battHist[i], v = Number(p[key]);
+        if (!p.t || !isFinite(v) || p.t < start) {
+          emitBucket(); bucket = -1; drawing = false; continue;
+        }
+        // A collector outage should be visible, not bridged by a misleading line.
+        if (prevT && p.t - prevT > 20000) {
+          emitBucket(); bucket = -1; drawing = false;
+        }
+        var nextBucket = Math.max(0, Math.min(W - 1,
+          Math.floor((p.t - start) / span * W)));
+        if (bucket !== -1 && nextBucket !== bucket) emitBucket();
+        bucket = nextBucket;
+        bucketRows.push({ i: i, t: p.t, v: v });
+        prevT = p.t;
+      }
+      emitBucket();
+      return d;
+    },
+    latestBatterySample() {
+      return this.battHist.length ? this.battHist[this.battHist.length - 1] : null;
+    },
+    battFractionFromEvent(e) {
+      if (!e || !e.currentTarget) return null;
+      var rect = e.currentTarget.getBoundingClientRect();
+      if (!rect || !rect.width) return null;
+      return Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    },
+    battPointerYFromEvent(e) {
+      if (!e || !e.currentTarget || e.clientY == null) return null;
+      var rect = e.currentTarget.getBoundingClientRect();
+      if (!rect || !rect.height) return null;
+      return Math.max(0, Math.min(42, (e.clientY - rect.top) / rect.height * 42));
+    },
+    selectBattHover(fraction, key, pointerY) {
+      if (fraction == null || !this.battHist.length) return;
+      fraction = Math.max(0, Math.min(1, fraction));
+      this._battHoverFraction = fraction;
+      var cache = this._battChartCache;
+      var cacheValid = cache && cache.hist === this.battHist &&
+        cache.window === this.battHistWindow && cache.now === this.battHistNow;
+      // Use the exact time bounds that generated the cached SVG path. Without
+      // this, the moving "now" edge can shift a narrow one-sample spike away
+      // from the pointer by several pixels between history polls.
+      var bounds = cacheValid ? cache : this.battChartBounds();
+      var end = bounds.end;
+      var start = bounds.start;
+      var target = start + fraction * (end - start);
+      // History is oldest-first. Binary search makes pointer work O(log n)
+      // even in the 24-hour view (~21,600 samples).
+      var rows = this.battHist, lo = 0, hi = rows.length;
+      while (lo < hi) {
+        var mid = (lo + hi) >> 1;
+        if ((rows[mid].t || 0) < target) lo = mid + 1;
+        else hi = mid;
+      }
+      var candidates = [];
+      var range = cacheValid && cache.byKey ? cache.byKey[key] : null;
+      if (pointerY != null && range) {
+        // A one-sample current/voltage excursion may be only one pixel wide.
+        // Consider nearby true samples and choose the point geometrically
+        // closest to the pointer, so moving down toward the spike selects it.
+        var tolerance = (end - start) * 7 / 900;
+        var left = lo;
+        while (left > 0 && rows[left - 1].t >= target - tolerance) left--;
+        for (var ci = left; ci < rows.length &&
+             rows[ci].t <= target + tolerance; ci++) {
+          candidates.push(rows[ci]);
+        }
+      }
+      if (!candidates.length) {
+        if (lo < rows.length) candidates.push(rows[lo]);
+        if (lo > 0) candidates.push(rows[lo - 1]);
+      }
+      var nearest = null, distance = Infinity;
+      for (var i = 0; i < candidates.length; i++) {
+        var s = candidates[i];
+        if (!this.batterySamplePresent(s) || s.t < start) continue;
+        var d;
+        if (pointerY != null && range && isFinite(Number(s[key]))) {
+          var dx = Math.abs(s.t - target) / Math.max(1, end - start) * 900;
+          var sy = this.battMetricY(key, s, range[0], range[1]);
+          d = dx * dx + Math.pow(sy - pointerY, 2);
+        } else {
+          d = Math.abs(s.t - target);
+        }
+        if (d < distance) { nearest = s; distance = d; }
+      }
+      // Most pointer events still land on the same 4-second sample. Avoid a
+      // reactive assignment (and full component rerender) unless it changed.
+      if (nearest && (!this.battHover || nearest.t !== this.battHover.t)) {
+        this.battHover = nearest;
+      }
+      if (key && this.battHoverKey !== key) this.battHoverKey = key;
+    },
+    positionBattHover(target, fraction) {
+      // Move the visual cursor directly instead of making Vue rerender the
+      // whole MudiModem page for every pixel of pointer travel. Values remain
+      // reactive and update only when the nearest real sample changes.
+      if (!target || !target.querySelector) return;
+      var x = Math.max(0, Math.min(900, fraction * 900));
+      var line = target.querySelector(".mm-bhist-cross");
+      var dot = target.querySelector(".mm-bhist-dot");
+      var tip = target.querySelector(".mm-bhist-float");
+      if (line) {
+        line.setAttribute("x1", x.toFixed(1));
+        line.setAttribute("x2", x.toFixed(1));
+      }
+      if (dot) dot.setAttribute("cx", x.toFixed(1));
+      if (tip) {
+        tip.style.left = (fraction * 100).toFixed(2) + "%";
+        tip.style.transform = fraction > .9
+          ? "translateX(calc(-100% - 10px))" : "translateX(10px)";
+      }
+    },
+    setBattHoverFromEvent(e, key) {
+      var fraction = this.battFractionFromEvent(e);
+      if (fraction == null) return;
+      // Intentionally undeclared in data(): Vue 2 leaves this scratch value
+      // non-reactive, so every raw mousemove does not rerender the page.
+      this._battHoverFraction = fraction;
+      this._battHoverKey = key;
+      this._battHoverPointerY = this.battPointerYFromEvent(e);
+      this._battHoverTarget = e.currentTarget;
+      if (this._battHoverFrame) return;
+      var self = this;
+      var run = function () {
+        self._battHoverFrame = null;
+        self.selectBattHover(self._battHoverFraction, self._battHoverKey,
+          self._battHoverPointerY);
+        self.positionBattHover(self._battHoverTarget, self._battHoverFraction);
+      };
+      this._battHoverFrame = (typeof window !== "undefined" && window.requestAnimationFrame)
+        ? window.requestAnimationFrame(run)
+        : setTimeout(run, 16);
+    },
+    enterBattHover(e, key) {
+      var fraction = this.battFractionFromEvent(e);
+      if (fraction == null) return;
+      // First contact should never wait behind a queued pointer update.
+      if (this._battHoverFrame) {
+        if (typeof window !== "undefined" && window.cancelAnimationFrame) {
+          window.cancelAnimationFrame(this._battHoverFrame);
+        } else {
+          clearTimeout(this._battHoverFrame);
+        }
+        this._battHoverFrame = null;
+      }
+      this._battHoverFraction = fraction;
+      this._battHoverKey = key;
+      this._battHoverPointerY = this.battPointerYFromEvent(e);
+      this._battHoverTarget = e.currentTarget;
+      this.selectBattHover(fraction, key, this._battHoverPointerY);
+      var self = this;
+      if (this.$nextTick) {
+        this.$nextTick(function () {
+          self.positionBattHover(self._battHoverTarget, self._battHoverFraction);
+        });
+      }
+    },
+    clearBattHover() {
+      if (this._battHoverFrame) {
+        if (typeof window !== "undefined" && window.cancelAnimationFrame) {
+          window.cancelAnimationFrame(this._battHoverFrame);
+        } else {
+          clearTimeout(this._battHoverFrame);
+        }
+        this._battHoverFrame = null;
+      }
+      this.battHover = null;
+      this.battHoverKey = null;
+      this._battHoverFraction = null;
+      this._battHoverKey = null;
+      this._battHoverPointerY = null;
+      this._battHoverTarget = null;
+    },
+    battHoverX(sample) {
+      if (this._battHoverFraction != null) {
+        return Math.max(0, Math.min(900, this._battHoverFraction * 900));
+      }
+      if (!sample || !sample.t) return null;
+      var cache = this._battChartCache;
+      var valid = cache && cache.hist === this.battHist &&
+        cache.window === this.battHistWindow && cache.now === this.battHistNow;
+      var bounds = valid ? cache : this.battChartBounds();
+      var end = bounds.end;
+      var start = bounds.start;
+      return Math.max(0, Math.min(900, (sample.t - start) / Math.max(1, end - start) * 900));
+    },
+    battMetricY(key, sample, min, max) {
+      if (!sample) return null;
+      var v = Number(sample[key]);
+      if (!isFinite(v)) return null;
+      return Math.max(0, Math.min(42, 42 - (v - min) /
+        Math.max(.001, max - min) * 42));
+    },
+    battValue(sample, key, digits, unit, scale) {
+      var value = sample && Number(sample[key]);
+      if (!isFinite(value)) return "—";
+      return (value / (scale || 1)).toFixed(digits) + unit;
+    },
+    battTime(sample) {
+      if (!sample || !sample.t) return "—";
+      var zh = this.mmText("en", "zh") === "zh";
+      try {
+        return new Date(sample.t).toLocaleTimeString(zh ? "zh-CN" : "en-US", {
+          hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: !zh
+        });
+      } catch (_) {
+        return new Date(sample.t).toLocaleTimeString();
+      }
+    },
+    battAgo(sample) {
+      if (!sample || !sample.t) return "—";
+      var seconds = Math.max(0, Math.round((this.battHistoryEnd() - sample.t) / 1000));
+      if (seconds < 60) {
+        return this.mmText(seconds + "s ago", seconds + " 秒前");
+      }
+      var minutes = Math.round(seconds / 60);
+      if (minutes < 60) {
+        return this.mmText(minutes + " min ago", minutes + " 分钟前");
+      }
+      var hours = Math.round(minutes / 60);
+      return this.mmText(hours + " h ago", hours + " 小时前");
+    },
+    renderBatteryHistory(h) {
+      var self = this;
+      var latest = this.latestBatterySample();
+      var focus = this.battHover || latest;
+      var T = function (en, zh) { return self.mmText(en, zh); };
+      var ranges = [[15, T("15 m", "15 分钟")], [60, T("1 h", "1 小时")],
+        [360, T("6 h", "6 小时")], [1440, T("24 h", "24 小时")]];
+      var metric = function (label, key, color, unit, digits, fixedMin, fixedMax) {
+        var chart = self.battChartData(key, digits, unit,
+          key === "bat_voltage_mv" ? 1000 : 1, fixedMin, fixedMax);
+        var range = chart.range;
+        var value = focus && Number(focus[key]);
+        var displayValue = key === "bat_voltage_mv" ? value / 1000 : value;
+        var shown = isFinite(displayValue) ? displayValue.toFixed(digits) + unit : "—";
+        var observed = chart.observed;
+        var path = chart.path;
+        var hx = self.battHoverX(self.battHover);
+        var hy = self.battMetricY(key, self.battHover, range[0], range[1]);
+        var tipLeft = hx == null ? 0 : hx / 9;
+        var tipTop = hy == null ? 0 : (hy < 18 ? hy + 7 : hy - 39);
+        var tipClass = "mm-bhist-float" +
+          (tipLeft < 10 ? " edge-left" : (tipLeft > 90 ? " edge-right" : ""));
+        return h("div", { staticClass: "mm-bhist-row" }, [
+          h("div", { staticClass: "mm-bhist-label" }, [
+            h("span", {}, label), h("b", {}, shown),
+            h("small", {}, T("Range ", "范围 ") + observed)
+          ]),
+          h("div", { staticClass: "mm-bhist-plotarea",
+            on: {
+              mouseenter: function (e) { self.enterBattHover(e, key); },
+              mousemove: function (e) { self.setBattHoverFromEvent(e, key); },
+              mouseleave: self.clearBattHover
+            } }, [
+            h("svg", { attrs: { viewBox: "0 0 900 42", preserveAspectRatio: "none",
+              role: "img", "aria-label": label } }, [
+              key === "bat_current_ma"
+                ? h("line", { attrs: {
+                    x1: 0, x2: 900,
+                    y1: (42 - (0 - range[0]) / Math.max(.001, range[1] - range[0]) * 42).toFixed(1),
+                    y2: (42 - (0 - range[0]) / Math.max(.001, range[1] - range[0]) * 42).toFixed(1),
+                    stroke: "var(--divider)", "stroke-width": 1
+                  } })
+                : null,
+              path ? h("path", { attrs: { d: path, fill: "none", stroke: color,
+                "stroke-width": 2.3, "vector-effect": "non-scaling-stroke" } }) : null,
+              hx != null && self.battHoverKey === key ? h("line", {
+                staticClass: "mm-bhist-cross", attrs: {
+                x1: hx.toFixed(1), x2: hx.toFixed(1), y1: 0, y2: 42,
+                stroke: "var(--text-secondary)", "stroke-width": 1,
+                "stroke-dasharray": "3 3", "vector-effect": "non-scaling-stroke"
+              } }) : null,
+              hx != null && hy != null && self.battHoverKey === key ? h("circle", {
+                staticClass: "mm-bhist-dot", attrs: {
+                cx: hx.toFixed(1), cy: hy.toFixed(1), r: 4,
+                fill: color, stroke: "var(--background-card)", "stroke-width": 2,
+                "vector-effect": "non-scaling-stroke"
+              } }) : null
+            ]),
+            self.battHover && self.battHoverKey === key
+              ? h("div", {
+                  staticClass: tipClass,
+                  style: { left: tipLeft.toFixed(2) + "%", top: tipTop.toFixed(1) + "px" }
+                }, [
+                  h("b", {}, self.battAgo(focus) + " · " + self.battTime(focus)),
+                  h("span", {}, label + " " + shown)
+                ])
+              : null
+          ])
+        ]);
+      };
+      var kids = [
+        h("div", { staticClass: "mm-bhist-head" }, [
+          h("div", { staticClass: "mm-card-h" }, T("Battery history", "电池历史")),
+          h("div", { staticClass: "mm-bhist-ranges" }, ranges.map(function (r) {
+            return h("button", {
+              staticClass: "mm-range" + (self.battHistWindow === r[0] ? " on" : ""),
+              on: { click: function () { self.setBattHistoryWindow(r[0]); } }
+            }, r[1]);
+          }))
+        ])
+      ];
+      if (this.battHistErr) kids.push(h("div", { staticClass: "mm-note" }, this.battHistErr));
+      if (!latest) {
+        kids.push(h("div", { staticClass: "mm-empty" },
+          this.battHistLoading ? T("Loading battery history…", "正在加载电池历史…") :
+            T("Battery history will appear after the first new sample.",
+              "采集到第一条新数据后将显示电池历史。")));
+      } else {
+        kids.push(h("div", { staticClass: "mm-bhist-status" },
+          (latest.bat_charger_online
+            ? T("Charger connected", "已接入外部电源")
+            : T("On battery", "正在使用电池")) + " · " +
+          (latest.bat_limit_active && Number(latest.bat_charge_en) === 0
+            ? T("Charging blocked by limit", "已按上限停止充电")
+            : T("Charge control normal", "充电控制正常"))));
+        if (!this.battHover) {
+          kids.push(h("div", { staticClass: "mm-bhist-help" },
+            T("Move the pointer over a curve to inspect that moment.",
+              "将鼠标移到曲线上即可查看该时刻的数值。")));
+        }
+        kids.push(metric(T("State of charge", "电量"), "bat_capacity_gui",
+          "var(--primary)", "%", 0, 0, 100));
+        kids.push(metric(T("Voltage", "电压"), "bat_voltage_mv",
+          "var(--success)", " V", 3, null, null));
+        kids.push(metric(T("Current", "电流"), "bat_current_ma",
+          "var(--warning)", " mA", 0, null, null));
+        kids.push(metric(T("Temperature", "温度"), "bat_temp_c",
+          "var(--error)", " °C", 1, null, null));
+        kids.push(h("div", { staticClass: "mm-bhist-axis" }, [
+          h("span", {}, self.battChartStartLabel()),
+          h("span", {}, T("Now", "现在"))
+        ]));
+      }
+      return h("div", { staticClass: "mm-card mm-bhist" }, kids);
     },
     fetchLcd() {
       var self = this;
@@ -962,6 +1619,8 @@ module.exports = {
           battKids.push(h("div", { staticClass: "mm-note" }, this.battLimitErr));
         }
       } else {
+        var targetDigits = String(Math.round(Number(self.battLimitDraft) || 0)).replace("-", "").length;
+        var targetInputWidth = (Math.max(2, Math.min(3, targetDigits)) + 0.15) + "ch";
         battKids.push(h("div", { staticClass: "mm-kv" }, [
           h("label", { staticClass: "mm-k" }, [
             h("input", {
@@ -978,8 +1637,13 @@ module.exports = {
         ]));
         battKids.push(h("div", { staticClass: "mm-kv" }, [
           h("span", { staticClass: "mm-k" }, "Target"),
-          h("span", { staticClass: "mm-v" }, [
+          h("span", { staticClass: "mm-v mm-batt-target" }, [
             h("input", {
+              staticClass: "mm-batt-target-input",
+              style: {
+                width: targetInputWidth, minWidth: targetInputWidth,
+                maxWidth: targetInputWidth, flex: "0 0 " + targetInputWidth
+              },
               attrs: {
                 type: "number", min: 20, max: 100, step: 1,
                 disabled: !bl.enabled || !!self.battLimitBusy
@@ -992,33 +1656,56 @@ module.exports = {
                 change: function () { self.applyBattLimit({ limit_gui: self.battLimitDraft }); }
               }
             }),
-            " % GUI",
+            h("span", { staticClass: "mm-batt-unit" }, "% GUI"),
             h("span", { staticClass: "mm-note" },
-              "  (≈ " + (bl.limit_gauge != null ? bl.limit_gauge : "—") + "% gauge)")
+              "(≈ " + (bl.limit_gauge != null ? bl.limit_gauge : "—") + "% gauge)")
           ])
         ]));
-        var capBits = (bl.capacity_gauge != null ? bl.capacity_gauge + "% gauge" : "—")
-          + " / ~" + (bl.capacity_gui != null ? bl.capacity_gui + "% GUI" : "—");
+        var T = function (en, zh) { return self.mmText(en, zh); };
+        var targetGui = bl.limit_gui != null ? bl.limit_gui + "%" : "—";
+        var currentGui = bl.capacity_gui != null ? bl.capacity_gui + "%" : "—";
+        var latestBat = this.latestBatterySample();
+        var sampleFresh = latestBat && latestBat.t &&
+          Math.abs(this.battHistoryEnd() - latestBat.t) <= 30000;
+        var chargeStopped = !!(sampleFresh && bl.charger_online &&
+          Number(latestBat.bat_charge_en) === 0 &&
+          Math.abs(Number(latestBat.bat_current_ma)) <= 10);
         var statusLine;
         if (bl.active) {
-          statusLine = "Active · " + (bl.active_gauge != null ? bl.active_gauge + "% gauge" : "on")
-            + " · " + capBits;
+          statusLine = T("Charge limit running", "限充运行中") +
+            " · " + T("Target ", "目标 ") + targetGui +
+            " · " + T("Current ~", "当前约 ") + currentGui;
+          if (chargeStopped) {
+            statusLine += " · " + T("Charging stopped", "已停止充电");
+          }
         } else if (bl.enabled && !bl.charger_online) {
-          statusLine = "Armed · will apply when charger connects · " + capBits;
+          statusLine = T("Charge limit enabled", "限充已启用") +
+            " · " + T("Target ", "目标 ") + targetGui +
+            " · " + T("Waiting for external power", "等待接入外部电源") +
+            " · " + T("Current ~", "当前约 ") + currentGui;
         } else if (bl.enabled && bl.charger_online) {
-          statusLine = "Enabled · not active · " + capBits;
+          statusLine = T("Charge limit enabled but not running", "限充已启用但未运行") +
+            " · " + T("Target ", "目标 ") + targetGui +
+            " · " + T("Current ~", "当前约 ") + currentGui;
         } else {
-          statusLine = "Off · " + capBits;
+          statusLine = T("Charge limit off", "限充已关闭") +
+            " · " + T("Current ~", "当前约 ") + currentGui;
         }
-        battKids.push(row("Status", statusLine));
-        battKids.push(row("Charger", bl.charger_online ? "Plugged in" : "Unplugged"));
+        battKids.push(row(T("Status", "状态"), statusLine));
+        battKids.push(h("div", { staticClass: "mm-note mm-batt-raw" },
+          T("Low-level reading: target ", "底层读数：目标 ") +
+          (bl.limit_gauge != null ? bl.limit_gauge + "%" : "—") +
+          T(", current ", "，当前 ") +
+          (bl.capacity_gauge != null ? bl.capacity_gauge + "%" : "—")));
+        battKids.push(row(T("Charger", "充电器"),
+          bl.charger_online ? T("Plugged in", "已接入电源") : T("Unplugged", "未接入电源")));
         if (this.battLimitErr) {
           battKids.push(h("div", { staticClass: "mm-note" }, this.battLimitErr));
         }
       }
       var batt = h("div", { staticClass: "mm-card" }, battKids);
 
-      return h("div", {}, [device, app, batt]);
+      return h("div", {}, [device, app, batt, this.renderBatteryHistory(h)]);
     },
     renderLcd(h) {
       var self = this;
@@ -1076,7 +1763,8 @@ module.exports = {
             }))
           ])
         ]));
-        var PG = [["0", "Signal"], ["1", "WiFi"], ["2", "System"], ["3", "Ethernet"]];
+        var PG = [["0", "Signal"], ["1", "Speedtest"], ["2", "WiFi"],
+                  ["3", "System"], ["4", "Ethernet"]];
         kids.push(h("div", { staticClass: "mm-kv" }, [
           h("span", { staticClass: "mm-k" }, "Default page"),
           h("span", { staticClass: "mm-v" }, [
@@ -1090,7 +1778,9 @@ module.exports = {
           ])
         ]));
         kids.push(row("Status", lc.running ? "Running" : "Stopped"));
-        kids.push(h("div", { staticClass: "mm-note", style: { fontWeight: "700", color: "#000" } },
+        kids.push(h("div", { staticClass: "mm-note" },
+          "Swipe left or right on the front panel to switch between Signal, Speedtest, WiFi, System, and Ethernet."));
+        kids.push(h("div", { staticClass: "mm-note", style: { fontWeight: "700", color: "var(--text-regular)" } },
           "Enabling takes over the front panel from GL's stock screen. Long-press the panel (~1.6s) to toggle back and forth. GL screen needs to be loaded from scratch, will take a couple of seconds to appear."));
         if (this.lcdErr) kids.push(h("div", { staticClass: "mm-note" }, this.lcdErr));
       }
@@ -1841,6 +2531,26 @@ module.exports = {
         '.mm-tab.on{color:var(--primary);border-bottom-color:var(--primary);font-weight:600}' +
         '.mm-tab:disabled{color:var(--text-hint);cursor:default}' +
         '.mm-card{background:var(--background-card);border-radius:4px;box-shadow:0 1px 5px rgba(0,0,0,.06);padding:13px 14px}' +
+        '.mm-card+.mm-card{margin-top:11px}' +
+        '.mm-bhist-head{display:flex;justify-content:space-between;align-items:center;gap:12px}' +
+        '.mm-bhist-ranges{display:flex;gap:4px;flex-wrap:wrap}' +
+        '.mm-range{font:inherit;font-size:10.5px;padding:3px 8px;border-radius:10px;border:1px solid var(--divider);background:transparent;color:var(--text-secondary);cursor:pointer}' +
+        '.mm-range.on{color:#fff;background:var(--primary);border-color:var(--primary)}' +
+        '.mm-bhist-status{font-size:11px;color:var(--text-badge);margin:2px 0 8px}' +
+        '.mm-bhist-help{font-size:10.5px;color:var(--text-hint);margin:0 0 5px}' +
+        '.mm-bhist-tip{display:flex;align-items:center;gap:12px;flex-wrap:wrap;min-height:25px;padding:5px 8px;margin:0 0 5px;border-radius:4px;background:var(--background-title);font-size:11px;color:var(--text-secondary)}' +
+        '.mm-bhist-tip b{color:var(--text-title);font-weight:600}.mm-bhist-tip span{white-space:nowrap}' +
+        '.mm-bhist-row{display:grid;grid-template-columns:112px minmax(0,1fr);align-items:center;gap:12px;padding:5px 0;border-top:1px solid var(--divider)}' +
+        '.mm-bhist-label{display:flex;flex-direction:column;font-size:11px;color:var(--text-badge)}' +
+        '.mm-bhist-label b{font-size:14px;color:var(--text-title);font-weight:600;margin-top:2px}' +
+        '.mm-bhist-label small{font-size:9px;color:var(--text-hint);margin-top:1px;white-space:nowrap}' +
+        '.mm-bhist-plotarea{position:relative;width:100%;height:42px;min-width:0}' +
+        '.mm-bhist-row svg{display:block;width:100%;height:42px;overflow:hidden;cursor:crosshair}' +
+        '.mm-bhist-float{position:absolute;z-index:5;transform:translateX(10px);pointer-events:none;min-width:78px;padding:5px 7px;border-radius:4px;background:rgba(8,10,16,.94);box-shadow:0 2px 7px rgba(0,0,0,.28);color:#fff;font-size:10.5px;line-height:1.35;white-space:nowrap}' +
+        '.mm-bhist-float b,.mm-bhist-float span{display:block;color:#fff}.mm-bhist-float b{font-weight:600}' +
+        '.mm-bhist-float.edge-left{transform:translateX(10px)}.mm-bhist-float.edge-right{transform:translateX(calc(-100% - 10px))}' +
+        '.mm-bhist-axis{display:flex;justify-content:space-between;margin-left:124px;font-size:9.5px;color:var(--text-hint)}' +
+        '@media (max-width:600px){.mm-bhist-row{grid-template-columns:86px minmax(0,1fr)}.mm-bhist-axis{margin-left:98px}}' +
         '.mm-sect{font-size:13px;font-weight:600;color:var(--text-title)}.mm-hint{font-size:11.5px;color:var(--text-badge)}' +
         '.mm-dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:12px 16px;margin-top:11px}' +
         '.mm-dl .k{display:block;font-size:9px;letter-spacing:.05em;text-transform:uppercase;color:var(--text-badge)}.mm-dl b{font-size:13px;font-weight:600;color:var(--text-title)}' +
@@ -1921,6 +2631,10 @@ module.exports = {
         '.mm-kv{display:flex;gap:12px;padding:4px 0;font-size:14px}' +
         '.mm-k{color:var(--text-hint);min-width:64px}' +
         '.mm-v{color:var(--text)}' +
+        '.mm-batt-target{display:inline-flex;align-items:baseline;gap:3px;flex-wrap:wrap}' +
+        '.mm .mm-batt-target .mm-batt-target-input{box-sizing:border-box;padding-left:0!important;padding-right:0!important;margin:0!important;text-align:left;-moz-appearance:textfield}' +
+        '.mm-batt-target-input::-webkit-inner-spin-button,.mm-batt-target-input::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}' +
+        '.mm-batt-unit{white-space:nowrap}.mm-batt-target .mm-note{margin:0 0 0 2px}' +
         '.mm-link{color:var(--primary);cursor:pointer;text-decoration:underline}' +
         '.mm-warn{color:var(--warning)}' +
         '.mm-upd{color:var(--text-hint)}' +
@@ -2315,22 +3029,25 @@ module.exports = {
           if (ra !== rb) return ra - rb;   // 5G above LTE
           var ca = ckey(a), cb = ckey(b);
           if (ca !== cb) return ca < cb ? -1 : 1;
-          if (a.rsrp === undefined && b.rsrp === undefined) return 0;
-          if (a.rsrp === undefined) return 1;
-          if (b.rsrp === undefined) return -1;
+          var av = self.validScanRsrp(a), bv = self.validScanRsrp(b);
+          if (!av && !bv) return 0;
+          if (!av) return 1;
+          if (!bv) return -1;
           return b.rsrp - a.rsrp;   // -84 before -95 (strongest first)
         });
         var rows = sorted.map(function (tw, i) {
-          var q = tw.rsrp !== undefined ? (tw.rsrp >= -95 ? "good" : (tw.rsrp >= -105 ? "fair" : "poor")) : "none";
+          var rsrpValid = self.validScanRsrp(tw);
+          var q = rsrpValid ? (tw.rsrp >= -95 ? "good" : (tw.rsrp >= -105 ? "fair" : "poor")) : "none";
           var confirming = self.lockConfirm && self.lockConfirm.scanIdx === i;
           var target = self.scanTarget(tw);
+          var displayBand = self.scanBand(tw);
           return h("div", { key: i, staticClass: "mm-scan-row" }, [
             h("span", { staticClass: "mm-scan-badge" }, tw.network_type || "?"),
             h("span", (tw.carrier || ((tw.mcc || "") + "-" + (tw.mnc || ""))) + "  " + (tw.cellid || "")),
-            h("span", (/5G/.test(tw.network_type || "") ? "n" : "B") + (tw.band !== undefined ? tw.band : "?") +
+            h("span", (/5G/.test(tw.network_type || "") ? "n" : "B") + (displayBand !== null ? displayBand : "?") +
               "  ARFCN " + tw.freq + "  PCI " + tw.pci),
             h("span", { style: { color: self.qColor(q) } },
-              tw.rsrp !== undefined ? tw.rsrp + " dBm" : ""),
+              rsrpValid ? tw.rsrp + " dBm" : "—"),
             confirming
               ? h("span", { staticStyle: { display: "flex", gap: "6px" } }, [
                   h("button", { staticClass: "mm-btn", on: { click: function () { self.lockConfirm = null; } } }, "Cancel"),

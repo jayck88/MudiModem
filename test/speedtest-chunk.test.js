@@ -138,6 +138,23 @@ test('fetchStatus(): a stale "done" status already on disk at mount does not pop
   } finally { unstubRpc(); calls; }
 });
 
+test('a late mount status reply cannot restart polling after destroy', async () => {
+  let resolve;
+  global.window = {
+    $rpcRequest() { return new Promise((r) => { resolve = r; }); }
+  };
+  try {
+    const c = loadChunk();
+    const vm = makeVm(c);
+    vm.fetchStatus(true);
+    c.beforeDestroy.call(vm);
+    resolve({ running: true, phase: 'download' });
+    await Promise.resolve(); await Promise.resolve();
+    assert.strictEqual(vm.statusPoll, null,
+      'destroyed speed-test page must not leak a one-second polling interval');
+  } finally { unstubRpc(); }
+});
+
 test('runTest(): a new run does not clear the previous lastResult until it completes', async () => {
   const vm = makeVm(loadChunk());
   vm.lastResult = { t: 1, iface: 'cellular', down_mbps: 10 };
@@ -289,6 +306,24 @@ test('renderGraph: draws a line for cellular results only when filtered', () => 
   assert.ok(svg, 'graph renders an svg once results exist');
   const paths = walk(svg).filter((n) => n.tag === 'path');
   assert.ok(paths.length >= 2, 'at least a download and upload line');
+});
+
+test('renderGraph: download/upload legend is normal HTML text, never stretched SVG text', () => {
+  const c = loadChunk();
+  const vm = makeVm(c);
+  vm.results = RESULTS;
+  vm.filterIface = 'cellular';
+  vm.resultsLoading = false;
+  const tree = c.render.call(vm, h);
+  const legend = walk(tree).find((n) => n.data.staticClass === 'mms-chart-legend');
+  const svg = walk(tree).find((n) => n.tag === 'svg');
+  assert.ok(legend, 'HTML chart legend renders');
+  assert.match(textOf(legend), /Download/);
+  assert.match(textOf(legend), /Upload/);
+  assert.strictEqual(walk(svg).filter((n) => n.tag === 'text' &&
+    /Download|Upload/.test(textOf(n))).length, 0, 'legend labels are not inside SVG');
+  assert.strictEqual(svg.data.attrs.preserveAspectRatio, undefined,
+    'SVG keeps its native aspect ratio instead of non-uniform squeezing');
 });
 
 test('renderGraph: hovering picks the nearest result and shows a full snapshot popover', () => {

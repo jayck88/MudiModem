@@ -39,7 +39,19 @@ assert(a.checked == true, "A checked")
 assert(a.update_available == true, "A update_available")
 assert(a.error == nil, "A no error")
 
+-- Localized/private editions can explicitly disable the upstream channel.
+writef(os.getenv("MUDIMODEM_VERSION_FILE"),
+  '{"version":"1.0.0-zh.1","edition":"zh-CN","auto_update":false}')
+local azh = M.app_version({})
+assert(azh.installed == "1.0.0-zh.1", "Azh installed")
+assert(azh.edition == "zh-CN", "Azh edition")
+assert(azh.auto_update == false, "Azh auto_update false")
+assert(azh.checked == false and azh.update_available == false, "Azh no upstream offer")
+local su = M.self_update({})
+assert(su.started == false and type(su.error) == "string", "Azh self-update refused")
+
 -- Case B: installed == latest  -> update_available false.
+writef(os.getenv("MUDIMODEM_VERSION_FILE"), '{"version":"1.0.0"}')
 writef(TMP .. "/remote.json", '{"version":"1.0.0"}')
 local b = M.app_version({})
 assert(b.update_available == false, "B up to date")

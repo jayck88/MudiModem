@@ -4,6 +4,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 HOST="${MUDI_HOST:-mudi}"
+if [ -n "${MUDI_SSH_KEY:-}" ]; then
+  ssh() { command ssh -i "$MUDI_SSH_KEY" "$@"; }
+fi
 
 # Model guard: 192.168.8.1 on this LAN is a DIFFERENT GL router (AXT1800).
 MODEL=$(ssh -o BatchMode=yes "root@$HOST" 'cat /proc/device-tree/model' 2>/dev/null | tr -d '\0')
@@ -17,6 +20,12 @@ echo "target OK: $MODEL"
 
 ssh -o BatchMode=yes "root@$HOST" 'cat > /www/views/gl-sdk4-ui-mudimodem.common.js.gz' \
   < build/gl-sdk4-ui-mudimodem.common.js.gz
+ssh -o BatchMode=yes "root@$HOST" 'mkdir -p /www/mudimodem && cat > /www/mudimodem/i18n.js' \
+  < build/mudimodem-i18n.js
+ssh -o BatchMode=yes "root@$HOST" 'mkdir -p /www/i18n && cat > /www/i18n/gl-sdk4-ui-mudimodem.en.json' \
+  < build/gl-sdk4-ui-mudimodem.en.json
+ssh -o BatchMode=yes "root@$HOST" 'mkdir -p /www/i18n && cat > /www/i18n/gl-sdk4-ui-mudimodem.zh-cn.json' \
+  < build/gl-sdk4-ui-mudimodem.zh-cn.json
 ssh -o BatchMode=yes "root@$HOST" 'cat > /usr/share/oui/menu.d/mudimodem.json' \
   < src/menu/mudimodem.json
 
@@ -154,6 +163,7 @@ if [ -f src/sbin/glbattlimit ]; then
     mkdir -p /etc/mudimodem
     [ -f /etc/mudimodem/battlimit.json ] || echo "{\"enabled\":false,\"limit_gui\":80}" > /etc/mudimodem/battlimit.json
     /etc/init.d/glbattlimit enable 2>/dev/null || true
+    /etc/init.d/glbattlimit start 2>/dev/null || true
   '
   echo "battery charge limit stack deployed"
 fi
@@ -162,6 +172,9 @@ fi
 # Idempotent: only add lines not already present.
 ssh -o BatchMode=yes "root@$HOST" 'f=/etc/sysupgrade.conf; touch "$f"; for p in \
   /www/views/gl-sdk4-ui-mudimodem.common.js.gz \
+  /www/mudimodem/i18n.js \
+  /www/i18n/gl-sdk4-ui-mudimodem.en.json \
+  /www/i18n/gl-sdk4-ui-mudimodem.zh-cn.json \
   /www/views/gl-sdk4-ui-mudimodem-tracking.common.js.gz \
   /usr/share/oui/menu.d/mudimodem.json \
   /usr/share/oui/menu.d/mudimodem-tracking.json \

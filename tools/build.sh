@@ -4,6 +4,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p build
+cp src/i18n/mudimodem-i18n.js build/mudimodem-i18n.js
+cp src/i18n/gl-sdk4-ui-mudimodem.en.json build/
+cp src/i18n/gl-sdk4-ui-mudimodem.zh-cn.json build/
 gzip -9 -n -c src/views/mudimodem.js > build/gl-sdk4-ui-mudimodem.common.js.gz
 cp src/menu/mudimodem.json build/mudimodem.json 2>/dev/null || true
 gzip -9 -n -c src/views/mudimodem-tracking.js > build/gl-sdk4-ui-mudimodem-tracking.common.js.gz
