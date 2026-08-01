@@ -15,8 +15,9 @@
 // corrected box-now so the axis doesn't jump if the browser clock differs.
 //
 // The middle bus is CELL ID (cell_info.id) + ARFCN — the box carries NO PCI over
-// ubus. Metrics arrive as numbers already (parsed by the collector); _level
-// buckets drive the GL quality ramp. All colour is GL theme tokens.
+// ubus. Metrics arrive as numbers already (parsed by the collector). Quality
+// colour is derived from those values so a missing GL `_level` field never
+// turns a valid reading grey. All colour is GL theme tokens.
 module.exports = (function () {
   "use strict";
 
@@ -27,7 +28,6 @@ module.exports = (function () {
   // saturated purple that survives the dark theme — its --gl-purple ramp is the
   // desaturated text ramp — so rose is the third distinct hue.) Signal QUALITY is
   // no longer painted on the lines; it lives in the hover readout + the strip.
-  // `lvl` is retained for the readout's quality colouring.
   var LINES = [
     { key: "rsrp", label: "RSRP · dBm", dom: [-120, -80], color: "var(--primary)", lvl: "rsrp_level" },
     { key: "sinr", label: "SINR · dB",  dom: [-10, 30],   color: "var(--success)", lvl: "sinr_level" },
@@ -240,10 +240,19 @@ module.exports = (function () {
         if (this.serverNow) return this.serverNow + (Date.now() - this.serverNowAt);
         return Date.now();
       },
-      qFromLevel: function (l) { return ({1:"poor",2:"fair",3:"good",4:"excellent"})[l] || "none"; },
+      signalQuality: function (metric, value) {
+        if (value === undefined || value === null || value === "" ||
+            !isFinite(Number(value))) return "none";
+        var v = Number(value);
+        if ((metric === "rsrp" || metric === "rsrq") && v === 0) return "none";
+        if (metric === "rsrp") return v >= -90 ? "good" : (v >= -100 ? "average" : "poor");
+        if (metric === "sinr") return v >= 13 ? "good" : (v >= 5 ? "average" : "poor");
+        if (metric === "rsrq") return v >= -10 ? "good" : (v >= -15 ? "average" : "poor");
+        return "none";
+      },
       qColor: function (q) {
-        return ({ poor:"var(--error)", fair:"var(--warning)", good:"var(--info-hover)",
-          excellent:"var(--success)", none:"var(--text-hint)" })[q];
+        return ({ poor:"var(--error)", average:"var(--warning)",
+          good:"var(--success)", none:"var(--text-hint)" })[q];
       },
       clock: function (t) {
         var d = new Date(t), p = function (n) { return (n < 10 ? "0" : "") + n; };
@@ -461,9 +470,9 @@ module.exports = (function () {
               val(v) + (u ? " " + u : ""))]);
         };
         var rows = [
-          row("RSRP", s.rsrp, "dBm", this.qFromLevel(s.rsrp_level)),
-          row("SINR", s.sinr, "dB", this.qFromLevel(s.sinr_level)),
-          row("RSRQ", s.rsrq, "dB", this.qFromLevel(s.rsrq_level)),
+          row("RSRP", s.rsrp, "dBm", this.signalQuality("rsrp", s.rsrp)),
+          row("SINR", s.sinr, "dB", this.signalQuality("sinr", s.sinr)),
+          row("RSRQ", s.rsrq, "dB", this.signalQuality("rsrq", s.rsrq)),
           row("Band", this.bandLabel(s), this.freqOf(s.band) ? "· " + this.freqOf(s.band) + " MHz" : "", null),
           row("Cell", s.id == null ? "—" : s.id, "", null),
           row("SIM", (s.carrier || "SIM") + " · " + s.slot, "", null)

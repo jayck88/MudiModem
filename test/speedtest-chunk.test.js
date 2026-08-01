@@ -75,7 +75,8 @@ test('runTest(): calls run_speedtest with the picked interface, sets running sta
     vm.runTest();
     assert.strictEqual(vm.status.running, true, 'optimistic running state set immediately');
     await Promise.resolve(); await Promise.resolve();
-    assert.deepStrictEqual(calls[0].params, ['sid', 'mudimodem', 'run_speedtest', { iface: 'wired' }]);
+    assert.deepStrictEqual(calls[0].params, ['sid', 'mudimodem', 'run_speedtest',
+      { iface: 'wired', engine: 'cloudflare' }]);
   } finally {
     if (vm && vm.statusPoll) clearInterval(vm.statusPoll);
     unstubRpc();
@@ -202,6 +203,37 @@ test('filtered: only shows results matching filterIface', () => {
   assert.strictEqual(vm.filtered[0].t, 1);
 });
 
+test('filtered: can separate Cloudflare and Speedtest.net history', () => {
+  const vm = makeVm(loadChunk());
+  vm.results = [
+    { t: 1, iface: 'cellular' }, // legacy result = Cloudflare
+    { t: 2, iface: 'cellular', engine: 'speedtest-net' }
+  ];
+  vm.filterIface = 'cellular';
+  vm.filterEngine = 'speedtest-net';
+  assert.deepStrictEqual(vm.filtered.map((r) => r.t), [2]);
+  vm.filterEngine = 'cloudflare';
+  assert.deepStrictEqual(vm.filtered.map((r) => r.t), [1]);
+});
+
+test('Speedtest.net selection is sent to the backend and shows its data warning', async () => {
+  const calls = stubRpc([{ started: true, engine: 'speedtest-net' }]);
+  let vm;
+  try {
+    const c = loadChunk();
+    vm = makeVm(c);
+    vm.runEngine = 'speedtest-net';
+    assert.match(textOf(c.render.call(vm, h)), /substantially more data/);
+    vm.runTest();
+    await Promise.resolve(); await Promise.resolve();
+    assert.deepStrictEqual(calls[0].params, ['sid', 'mudimodem', 'run_speedtest',
+      { iface: 'cellular', engine: 'speedtest-net' }]);
+  } finally {
+    if (vm && vm.statusPoll) clearInterval(vm.statusPoll);
+    unstubRpc();
+  }
+});
+
 test('interface dropdown marks a down interface as not connected', () => {
   const c = loadChunk();
   const vm = makeVm(c);
@@ -241,6 +273,26 @@ test('renderLatestResult: shows headline numbers + detail rows for the just-fini
   assert.match(txt, /T-Mobile/);
   assert.match(txt, /n71/);
   assert.match(txt, /-95 dBm/);
+});
+
+test('renderLatestResult: signal rows use numeric red/orange/green quality colours', () => {
+  const c = loadChunk();
+  const vm = makeVm(c);
+  vm.resultsLoading = false;
+  vm.lastResult = {
+    t: 2000, iface: 'cellular', down_mbps: 54, up_mbps: 24,
+    latency_ms: 49, jitter_ms: 6, rsrp: -97, sinr: 4, rsrq: -15
+  };
+  const rows = walk(c.render.call(vm, h)).filter(
+    (n) => n.data && n.data.staticClass === 'mms-latest-detail-row');
+  function valueColor(label) {
+    const row = rows.find((n) => textOf(n).startsWith(label));
+    const value = row && walk(row).find((n) => n.tag === 'b');
+    return value && value.data.style && value.data.style.color;
+  }
+  assert.strictEqual(valueColor('RSRP'), 'var(--warning)', '-97 dBm is average/orange');
+  assert.strictEqual(valueColor('SINR'), 'var(--error)', '4 dB is poor/red');
+  assert.strictEqual(valueColor('RSRQ'), 'var(--warning)', '-15 dB is average/orange');
 });
 
 test('renderLatestResult: null fields render as an honest em-dash placeholder', () => {
@@ -286,6 +338,22 @@ test('renderLatestResult: card sits between the controls card and the History ca
   const historyIdx = txt.indexOf('History');
   assert.ok(speedtestIdx >= 0 && latestIdx > speedtestIdx, 'Latest result comes after the page header');
   assert.ok(historyIdx > latestIdx, 'History still comes after Latest result');
+});
+
+test('renderLatestResult: detail labels and values use the compact local layout', () => {
+  const c = loadChunk();
+  const vm = makeVm(c);
+  vm.resultsLoading = false;
+  vm.lastResult = {
+    t: 1000, iface: 'cellular', engine: 'speedtest-net',
+    down_mbps: 47.1, up_mbps: 24.9, latency_ms: 37
+  };
+  const rows = walk(c.render.call(vm, h)).filter(
+    (n) => n.data && n.data.staticClass === 'mms-latest-detail-row');
+  const source = fs.readFileSync(SRC, 'utf8');
+  assert.ok(rows.length >= 8, 'latest-result detail rows use their own compact class');
+  assert.match(source, /\.mms-latest-detail-row\{[^}]*justify-content:flex-start/);
+  assert.doesNotMatch(source, /\.mms-latest-detail-row\{[^}]*space-between/);
 });
 
 const RESULTS = [

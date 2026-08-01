@@ -218,6 +218,24 @@ test('sliceReadout shows the nearby event and metric rows', () => {
   assert.match(txt, /RSRP/); assert.match(txt, /Band/);
 });
 
+test('sliceReadout uses numeric red/orange/green thresholds without _level fields', () => {
+  const c = loadChunk();
+  const vm = makeVm(c);
+  assert.strictEqual(vm.signalQuality('rsrp', -89), 'good');
+  assert.strictEqual(vm.signalQuality('rsrp', -97), 'average');
+  assert.strictEqual(vm.signalQuality('rsrp', -101), 'poor');
+  assert.strictEqual(vm.signalQuality('sinr', 13), 'good');
+  assert.strictEqual(vm.signalQuality('sinr', 5), 'average');
+  assert.strictEqual(vm.signalQuality('sinr', 4), 'poor');
+  assert.strictEqual(vm.signalQuality('rsrq', -10), 'good');
+  assert.strictEqual(vm.signalQuality('rsrq', -15), 'average');
+  assert.strictEqual(vm.signalQuality('rsrq', -16), 'poor');
+  assert.strictEqual(vm.signalQuality('rsrq', undefined), 'none');
+  assert.strictEqual(vm.qColor('good'), 'var(--success)');
+  assert.strictEqual(vm.qColor('average'), 'var(--warning)');
+  assert.strictEqual(vm.qColor('poor'), 'var(--error)');
+});
+
 test('fetches over RPC (get_history), never touches raw AT or window.__mmHist', () => {
   const src = fs.readFileSync(SRC, 'utf8');
   assert.match(src, /"get_history"/, 'reads history via the backend RPC');

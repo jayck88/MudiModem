@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""MudiModem's speed test runner — curl-based download/upload/latency test
-over a chosen outbound interface, with a signal/carrier/tower snapshot taken
-immediately before the test.
+"""MudiModem's dual-engine speed test runner.
+
+The default ``cloudflare`` engine is the original small, curl-based
+download/upload/latency test.  The optional ``speedtest-net`` engine invokes
+the bundled ARM64 speedtest-go client, which speaks the speedtest.net protocol.
+Both engines run over a chosen outbound interface and take the same
+signal/carrier/tower snapshot immediately before the test.
 
 Stdlib + curl subprocess only (matches mudimodem-at.py's footing: no pip, no
 compiled deps). Deployed standalone to /usr/lib/mudimodem/mudimodem-speedtest.py
@@ -19,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import re
 
 DOWN_URL = os.environ.get("MUDIMODEM_ST_DOWN_URL", "https://speed.cloudflare.com/__down")
 UP_URL = os.environ.get("MUDIMODEM_ST_UP_URL", "https://speed.cloudflare.com/__up")
@@ -33,7 +38,9 @@ LATENCY_N = int(os.environ.get("MUDIMODEM_ST_LATENCY_N", 5))
 HIST_PATH = os.environ.get("MUDIMODEM_ST_HIST", "/etc/mudimodem/speedtests.jsonl")
 STATUS_PATH = os.environ.get("MUDIMODEM_ST_STATUS", "/tmp/mudimodem/speedtest-status.json")
 LOCK_PATH = os.environ.get("MUDIMODEM_ST_LOCK", "/tmp/mudimodem/speedtest.lock")
+SPEEDTEST_GO = os.environ.get("MUDIMODEM_SPEEDTEST_GO", "/usr/lib/mudimodem/speedtest-go")
 HIST_MAX_LINES = 500
+ENGINES = ("cloudflare", "speedtest-net")
 
 
 def mbps(bytes_per_sec):
@@ -129,6 +136,126 @@ def ubus_call(obj, method, args=None):
 
 def resolve_iface(which):
     return resolve_iface_from_dump(ubus_call("network.interface", "dump"), which)
+
+
+def source_ipv4_from_dump(dump, device):
+    """Read *device*'s IPv4 address from OpenWrt's interface dump."""
+    if not isinstance(dump, dict) or not device:
+        return None
+    for iface in dump.get("interface") or []:
+        if not isinstance(iface, dict):
+            continue
+        if device not in (iface.get("l3_device"), iface.get("device")):
+            continue
+        for item in iface.get("ipv4-address") or []:
+            address = item.get("address") if isinstance(item, dict) else None
+            if isinstance(address, str) and re.match(
+                    r"^[0-9]+(?:\.[0-9]+){3}$", address):
+                return address
+    return None
+
+
+def source_ipv4(device):
+    """Return the first global IPv4 address assigned to *device*.
+
+    speedtest-go's ``--source`` accepts an address rather than an interface
+    name.  Binding is important on the Mudi because wired WAN and cellular can
+    both be up, and a result from the wrong egress would be actively
+    misleading.
+
+    Prefer OpenWrt's ubus data. oui-httpd/nginx runs with a deliberately small
+    PATH on GL firmware 4.8.5, while the full ``ip`` binary lives in /sbin;
+    relying on the bare command name made browser-triggered tests fail even
+    though the address was present. Explicit ip paths remain as a fallback.
+    """
+    address = source_ipv4_from_dump(
+        ubus_call("network.interface", "dump"), device)
+    if address:
+        return address
+    for ip_bin in ("/sbin/ip", "/usr/sbin/ip", "/bin/ip", "ip"):
+        try:
+            out = subprocess.run(
+                [ip_bin, "-4", "addr", "show", "dev", device],
+                capture_output=True, timeout=5, text=True)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if out.returncode != 0:
+            continue
+        m = re.search(
+            r"\binet\s+([0-9]+(?:\.[0-9]+){3})/", out.stdout or "")
+        if m:
+            return m.group(1)
+    return None
+
+
+def parse_speedtest_net(payload):
+    """Convert speedtest-go v1.7.x JSON into MudiModem's result schema."""
+    if not isinstance(payload, dict):
+        return None
+    servers = payload.get("servers")
+    if not isinstance(servers, list) or not servers or not isinstance(servers[0], dict):
+        return None
+    s = servers[0]
+
+    def number(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    dl = number(s.get("dl_speed"))       # bytes/s
+    ul = number(s.get("ul_speed"))       # bytes/s
+    latency = number(s.get("latency"))   # Go duration JSON: nanoseconds
+    jitter = number(s.get("jitter"))
+    if dl is None or ul is None or latency is None:
+        return None
+    return {
+        "down_mbps": round(dl * 8 / 1e6, 1),
+        "up_mbps": round(ul * 8 / 1e6, 1),
+        "latency_ms": round(latency / 1e6),
+        "jitter_ms": None if jitter is None else round(jitter / 1e6),
+        "server_id": s.get("id"),
+        "server_name": s.get("name"),
+        "server_sponsor": s.get("sponsor"),
+        "server_country": s.get("country"),
+        "server_distance_km": None if number(s.get("distance")) is None
+        else round(number(s.get("distance")), 1),
+    }
+
+
+def run_speedtest_net(device, cfg):
+    """Run the bundled speedtest.net-compatible engine.
+
+    Returns ``(result, error)``.  Standard mode is intentional here: this
+    engine is manual-only and exists specifically for a fuller saturation test;
+    the scheduled low-data trend test remains Cloudflare.
+    """
+    binary = cfg.get("speedtest_go") or SPEEDTEST_GO
+    if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+        return None, "Speedtest.net engine is not installed"
+    source = source_ipv4(device)
+    if not source:
+        return None, "could not resolve the selected interface IPv4 address"
+    cmd = [binary, "--json", "--ping-mode=http", "--source=" + source]
+    try:
+        out = subprocess.run(
+            cmd, capture_output=True,
+            timeout=cfg.get("speedtest_net_timeout", 180), text=True)
+    except subprocess.TimeoutExpired:
+        return None, "Speedtest.net test timed out"
+    except OSError as e:
+        return None, "could not start Speedtest.net engine: " + str(e)
+    if out.returncode != 0:
+        detail = (out.stderr or out.stdout or "test failed").strip().splitlines()
+        return None, (detail[-1] if detail else "Speedtest.net test failed")[:240]
+    try:
+        payload = json.loads((out.stdout or "").strip())
+    except ValueError:
+        return None, "Speedtest.net engine returned invalid JSON"
+    result = parse_speedtest_net(payload)
+    if result is None:
+        return None, "Speedtest.net engine returned an incomplete result"
+    return result, None
 
 
 def curl_probe(url, extra_args, timeout):
@@ -258,10 +385,12 @@ def parse_args(argv):
     skips ubus resolution entirely; the Lua backend and the scheduler daemon
     never pass it -- only --iface, which is always resolved live."""
     cfg = {
-        "trigger": "manual", "iface": "cellular", "timeout": 20.0, "device": None,
+        "trigger": "manual", "iface": "cellular", "engine": "cloudflare",
+        "timeout": 20.0, "device": None,
         "down_url": DOWN_URL, "up_url": UP_URL,
         "down_bytes": DOWN_BYTES, "up_bytes": UP_BYTES,
         "hist": HIST_PATH, "status": STATUS_PATH, "lock": LOCK_PATH,
+        "speedtest_go": SPEEDTEST_GO, "speedtest_net_timeout": 180,
     }
     i = 0
     while i < len(argv):
@@ -270,6 +399,8 @@ def parse_args(argv):
             cfg["trigger"] = _next(argv, i, a); i += 1
         elif a == "--iface":
             cfg["iface"] = _next(argv, i, a); i += 1
+        elif a == "--engine":
+            cfg["engine"] = _next(argv, i, a); i += 1
         elif a == "--device":
             cfg["device"] = _next(argv, i, a); i += 1
         elif a == "--timeout":
@@ -288,11 +419,17 @@ def parse_args(argv):
             cfg["status"] = _next(argv, i, a); i += 1
         elif a == "--lock":
             cfg["lock"] = _next(argv, i, a); i += 1
+        elif a == "--speedtest-go":
+            cfg["speedtest_go"] = _next(argv, i, a); i += 1
+        elif a == "--speedtest-net-timeout":
+            cfg["speedtest_net_timeout"] = float(_next(argv, i, a)); i += 1
         else:
             raise SystemExit("unknown arg: %s" % a)
         i += 1
     if cfg["iface"] not in ("cellular", "wired"):
         raise SystemExit("--iface must be 'cellular' or 'wired'")
+    if cfg["engine"] not in ENGINES:
+        raise SystemExit("--engine must be 'cloudflare' or 'speedtest-net'")
     return cfg
 
 
@@ -310,21 +447,47 @@ def main(argv):
             device, up = resolve_iface(cfg["iface"])
         if not up or not device:
             write_status(cfg["status"], {"running": False, "phase": "error",
-                                          "message": cfg["iface"] + " is not connected", "iface": cfg["iface"]})
+                                          "message": cfg["iface"] + " is not connected",
+                                          "iface": cfg["iface"], "engine": cfg["engine"]})
             return 3
 
         snapshot = build_snapshot(ubus_call("cellular.modem", "status"),
-                                   ubus_call("cellular.network", "info"),
-                                   ubus_call("cellular.sim", "status"))
+                                  ubus_call("cellular.network", "info"),
+                                  ubus_call("cellular.sim", "status"))
 
-        write_status(cfg["status"], {"running": True, "phase": "download", "iface": cfg["iface"]})
+        if cfg["engine"] == "speedtest-net":
+            write_status(cfg["status"], {
+                "running": True, "phase": "speedtestnet",
+                "iface": cfg["iface"], "engine": cfg["engine"]})
+            measured, err = run_speedtest_net(device, cfg)
+            if measured is None:
+                write_status(cfg["status"], {
+                    "running": False, "phase": "error", "message": err,
+                    "iface": cfg["iface"], "engine": cfg["engine"]})
+                return 4
+            result = {
+                "t": int(time.time() * 1000), "trigger": cfg["trigger"],
+                "iface": cfg["iface"], "engine": cfg["engine"]}
+            result.update(measured)
+            result.update(snapshot)
+            append_result(cfg["hist"], result)
+            write_status(cfg["status"], {
+                "running": False, "phase": "done", "result": result,
+                "iface": cfg["iface"], "engine": cfg["engine"]})
+            return 0
+
+        write_status(cfg["status"], {
+            "running": True, "phase": "download",
+            "iface": cfg["iface"], "engine": cfg["engine"]})
         down = run_download(device, cfg)
         if down is None:
             write_status(cfg["status"], {"running": False, "phase": "error",
-                                          "message": "download failed", "iface": cfg["iface"]})
+                                          "message": "download failed", "iface": cfg["iface"],
+                                          "engine": cfg["engine"]})
             return 4
 
-        write_status(cfg["status"], {"running": True, "phase": "upload", "iface": cfg["iface"]})
+        write_status(cfg["status"], {"running": True, "phase": "upload",
+                                      "iface": cfg["iface"], "engine": cfg["engine"]})
         upload_path = create_upload_file(cfg["up_bytes"])
         try:
             up_mbps = run_upload(device, cfg, upload_path)
@@ -335,22 +498,28 @@ def main(argv):
                 pass
         if up_mbps is None:
             write_status(cfg["status"], {"running": False, "phase": "error",
-                                          "message": "upload failed", "iface": cfg["iface"]})
+                                          "message": "upload failed", "iface": cfg["iface"],
+                                          "engine": cfg["engine"]})
             return 4
 
-        write_status(cfg["status"], {"running": True, "phase": "latency", "iface": cfg["iface"]})
+        write_status(cfg["status"], {"running": True, "phase": "latency",
+                                      "iface": cfg["iface"], "engine": cfg["engine"]})
         latency_ms, jitter_ms = run_latency(device, cfg)
         if latency_ms is None:
             write_status(cfg["status"], {"running": False, "phase": "error",
-                                          "message": "latency probe failed", "iface": cfg["iface"]})
+                                          "message": "latency probe failed", "iface": cfg["iface"],
+                                          "engine": cfg["engine"]})
             return 4
 
-        result = {"t": int(time.time() * 1000), "trigger": cfg["trigger"], "iface": cfg["iface"],
+        result = {"t": int(time.time() * 1000), "trigger": cfg["trigger"],
+                  "iface": cfg["iface"], "engine": cfg["engine"],
                   "down_mbps": down, "up_mbps": up_mbps,
                   "latency_ms": latency_ms, "jitter_ms": jitter_ms}
         result.update(snapshot)
         append_result(cfg["hist"], result)
-        write_status(cfg["status"], {"running": False, "phase": "done", "result": result})
+        write_status(cfg["status"], {"running": False, "phase": "done",
+                                      "result": result, "iface": cfg["iface"],
+                                      "engine": cfg["engine"]})
         return 0
     finally:
         lock.close()

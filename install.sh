@@ -38,7 +38,7 @@ cp_install()  { grab "$1"; cat "$tmp" > "$2"; chmod "$3" "$2"; rm -f "$tmp"; ech
 
 mkdir -p /www/views /www/mudimodem /usr/lib/mudimodem /usr/share/oui/menu.d \
          /usr/share/gl-validator.d /usr/lib/oui-httpd/rpc /usr/sbin /usr/bin \
-         /etc/init.d /etc/mudimodem /etc/hotplug.d/i2c
+         /usr/share/licenses/mudimodem /etc/init.d /etc/mudimodem /etc/hotplug.d/i2c
 
 echo "installing view chunks + menu + library:"
 gz_install src/views/mudimodem.js          /www/views/gl-sdk4-ui-mudimodem.common.js.gz
@@ -60,6 +60,8 @@ cp_install tools/mudimodem-lib   /usr/lib/mudimodem/mudimodem-lib   0755
 
 echo "installing speedtest runner + scheduler:"
 cp_install tools/mudimodem-speedtest.py      /usr/lib/mudimodem/mudimodem-speedtest.py 0755
+cp_install third_party/speedtest-go/v1.7.10/speedtest-go /usr/lib/mudimodem/speedtest-go 0755
+cp_install third_party/speedtest-go/v1.7.10/LICENSE /usr/share/licenses/mudimodem/speedtest-go-LICENSE 0644
 cp_install src/sbin/mudimodem-speedtestd     /usr/sbin/mudimodem-speedtestd           0755
 cp_install src/etc/init.d/mudimodem-speedtestd /etc/init.d/mudimodem-speedtestd       0755
 # Scheduler is off-by-default in its config; enable the service so a user who
@@ -164,6 +166,8 @@ for p in \
   /usr/lib/mudimodem/mudimodem-at.py \
   /usr/lib/mudimodem/mudimodem-lib \
   /usr/lib/mudimodem/mudimodem-speedtest.py \
+  /usr/lib/mudimodem/speedtest-go \
+  /usr/share/licenses/mudimodem/speedtest-go-LICENSE \
   /usr/sbin/mudimodem-speedtestd \
   /etc/init.d/mudimodem-speedtestd \
   /usr/sbin/mudimodem-revert \

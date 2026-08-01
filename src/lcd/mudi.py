@@ -18,7 +18,7 @@ The key=... bindings below are exactly what the future JSON layer will declare.
 Run on the Mudi:  python3 mudi.py [seconds]   (no arg = until STOCK UI tapped)
 Preview a frame:  python3 mudi.py --mock [signal|wifi|system|eth|settings] [hero|arc]
 """
-import sys, os, time, json, subprocess, threading, signal, re, socket, textwrap
+import sys, os, time, json, subprocess, threading, signal, re, socket
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
@@ -64,11 +64,77 @@ class Theme:
     BG=(8,10,14); CYAN=(0,214,214); DIM=(120,130,145); GRID=(28,34,44)
     INK=(234,244,250); SUB=(150,160,175); PANEL=(11,14,19)
     BTN=(18,22,30); BTN_BD=(40,60,66); DOT_OFF=(0,66,66)
+    WARNING=(245,158,11); ERROR=(239,68,68)
     bold = _load(_BOLD, (10,12,13,15))
     med  = _load(_MED,  (9,10,11))
     mono = _load(_MONO, (9,10,11,12,15,32))
 
 def ctext(d, cx, y, t, f, fill): d.text((cx - d.textlength(t, font=f)/2, y), t, font=f, fill=fill)
+
+def signal_quality(metric, value):
+    """Return good/average/poor/none using the same thresholds as the web UI."""
+    if value is None:
+        return "none"
+    try:
+        match = re.search(r"[-+]?\d+(?:\.\d+)?", str(value))
+        if not match:
+            return "none"
+        number = float(match.group(0))
+    except (TypeError, ValueError):
+        return "none"
+    limits = {
+        "rsrp": (-90, -100),
+        "sinr": (13, 5),
+        "rsrq": (-10, -15),
+    }.get(metric)
+    if not limits:
+        return "none"
+    if number >= limits[0]:
+        return "good"
+    if number >= limits[1]:
+        return "average"
+    return "poor"
+
+def signal_color(th, metric, value):
+    return {
+        "good": th.CYAN,
+        "average": th.WARNING,
+        "poor": th.ERROR,
+    }.get(signal_quality(metric, value), th.DIM)
+
+def wrap_text_pixels(d, text, font, max_width):
+    """Wrap mixed Chinese/Latin text by its rendered pixel width."""
+    lines = []
+    for paragraph in str(text).splitlines() or [""]:
+        line = ""
+        tokens = re.findall(r"[A-Za-z0-9]+(?:[._/%+:-][A-Za-z0-9]+)*|\s+|.",
+                            paragraph)
+        for token in tokens:
+            candidate = line + token
+            if not line or d.textlength(candidate, font=font) <= max_width:
+                line = candidate
+                continue
+            lines.append(line.rstrip())
+            line = token.lstrip()
+            # An unusually long Latin token still needs a safe fallback.
+            while line and d.textlength(line, font=font) > max_width:
+                cut = 1
+                while (cut < len(line) and
+                       d.textlength(line[:cut+1], font=font) <= max_width):
+                    cut += 1
+                lines.append(line[:cut])
+                line = line[cut:].lstrip()
+        if line or not lines:
+            lines.append(line.rstrip())
+    # Chinese closing punctuation must not begin a new line. Move one glyph
+    # from the preceding line with it instead of allowing a small overflow.
+    no_line_start = "，。！？、；：,.!?;:)]}）】》"
+    for i in range(1, len(lines)):
+        while lines[i] and lines[i][0] in no_line_start and lines[i-1]:
+            moved = lines[i-1][-1]
+            lines[i-1] = lines[i-1][:-1].rstrip()
+            lines[i] = moved + lines[i]
+    return lines
 
 def pack565(img):
     a = np.asarray(img, dtype=np.uint8).astype(np.uint16)
@@ -371,7 +437,7 @@ class SpeedtestSource(DataSource):
     """Read the existing web speed-test status/result files only while its LCD
        page is visible. Starting a test reuses the same runner and lock as the
        web page, so the two surfaces cannot run competing transfers."""
-    provides = ("speed.running", "speed.phase", "speed.error",
+    provides = ("speed.running", "speed.phase", "speed.error", "speed.engine",
                 "speed.down", "speed.up", "speed.latency", "speed.jitter")
     cadence = 0.8; name = "speedtest"
 
@@ -411,20 +477,25 @@ class SpeedtestSource(DataSource):
         phase = st.get("phase") or ("idle" if not running else "starting")
         result = st.get("result") if isinstance(st.get("result"), dict) else None
         if result is None and not running: result = self._last_history()
+        engine = st.get("engine")
+        if result: engine = result.get("engine") or engine
+        if engine not in ("cloudflare", "speedtest-net"): engine = "cloudflare"
         self._emit("speed.running", running)
         self._emit("speed.phase", phase)
         self._emit("speed.error", st.get("message") if phase == "error" else "")
+        self._emit("speed.engine", engine)
         for key, field in (("speed.down", "down_mbps"), ("speed.up", "up_mbps"),
                            ("speed.latency", "latency_ms"), ("speed.jitter", "jitter_ms")):
             self._emit(key, result.get(field) if result else None)
 
-    def start(self):
+    def start(self, engine="cloudflare"):
+        if engine not in ("cloudflare", "speedtest-net"): return False
         st = self._json(self.status_path)
         if st.get("running"): return False
         try:
             subprocess.Popen(
                 ["python3", self.speedtest_bin, "--trigger", "manual",
-                 "--iface", "cellular"],
+                 "--iface", "cellular", "--engine", engine],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True)
         except Exception as e:
@@ -435,6 +506,7 @@ class SpeedtestSource(DataSource):
         self._emit("speed.running", True)
         self._emit("speed.phase", "starting")
         self._emit("speed.error", "")
+        self._emit("speed.engine", engine)
         for key in ("speed.down", "speed.up", "speed.latency", "speed.jitter"):
             self._emit(key, None)
         return True
@@ -502,10 +574,12 @@ class Gauge(Widget):
     SUPPLIES_HISTORY = False
     LABEL = "Gauge"                                     # shown in the settings stepper
 
-    def __init__(self, app, value, level=None, series=None, unit="", series_label=None):
+    def __init__(self, app, value, level=None, series=None, unit="", series_label=None,
+                 quality_metric=None):
         super().__init__(app)
         self.k_value, self.k_level, self.k_series = value, level, series
         self.unit, self.series_label = unit, series_label
+        self.quality_metric = quality_metric
         self.value = None
 
 class ArcGauge(Gauge):
@@ -516,8 +590,9 @@ class ArcGauge(Gauge):
     LABEL = "Arc"
 
     def __init__(self, app, value, level=None, series=None, unit="", series_label=None,
+                 quality_metric=None,
                  cx=120, cy=92, r=50):
-        super().__init__(app, value, level, series, unit, series_label)
+        super().__init__(app, value, level, series, unit, series_label, quality_metric)
         self.cx, self.cy, self.r = cx, cy, r
         self.target = 0.0; self.frac = 0.0
     def wire(self):
@@ -530,8 +605,10 @@ class ArcGauge(Gauge):
     def draw(self, d, th):
         cx, cy, r = self.cx, self.cy, self.r
         d.arc((cx-r, cy-r, cx+r, cy+r), 135, 135+270, fill=th.GRID, width=8)
-        if self.frac > 0: d.arc((cx-r, cy-r, cx+r, cy+r), 135, 135+int(270*self.frac), fill=th.CYAN, width=8)
-        ctext(d, cx, cy-22, str(self.value) if self.value is not None else "--", th.mono[32], th.INK)
+        color = signal_color(th, self.quality_metric, self.value) if self.quality_metric else th.CYAN
+        if self.frac > 0: d.arc((cx-r, cy-r, cx+r, cy+r), 135, 135+int(270*self.frac), fill=color, width=8)
+        value_color = color if self.quality_metric else th.INK
+        ctext(d, cx, cy-22, str(self.value) if self.value is not None else "--", th.mono[32], value_color)
         ctext(d, cx, cy+15, self.unit, th.mono[11], th.DIM)
 
 class HeroGraph(Gauge):
@@ -544,8 +621,9 @@ class HeroGraph(Gauge):
     POINTS = 12                                          # x-axis capacity; also what _mock seeds
 
     def __init__(self, app, value, level=None, series=None, unit="", series_label=None,
+                 quality_metric=None,
                  x=12, y=TOP, w=W-24, h=HEIGHT):
-        super().__init__(app, value, level, series, unit, series_label)
+        super().__init__(app, value, level, series, unit, series_label, quality_metric)
         self.x, self.y, self.w, self.h = x, y, w, h
         self.hist = []
     def wire(self):
@@ -555,7 +633,9 @@ class HeroGraph(Gauge):
         if isinstance(v, (int, float)): self.hist = (self.hist + [v])[-self.POINTS:]
     def draw(self, d, th):
         x, y, w, h = self.x, self.y, self.w, self.h
-        d.text((x, y+12), str(self.value) if self.value is not None else "--", font=th.mono[32], fill=th.INK)
+        color = signal_color(th, self.quality_metric, self.value) if self.quality_metric else th.CYAN
+        value_color = color if self.quality_metric else th.INK
+        d.text((x, y+12), str(self.value) if self.value is not None else "--", font=th.mono[32], fill=value_color)
         d.text((x+2, y+50), self.unit, font=th.mono[11], fill=th.DIM)
         gx, gy = x+98, y; gw, gh = x+w-gx, h
         if len(self.hist) >= 2:
@@ -576,8 +656,8 @@ class HeroGraph(Gauge):
             f = lambda v: (v - lo) / span * 0.84 + 0.08
             pts = [(gx+2 + i*(gw-4)/(len(self.hist)-1), gy+gh-2 - f(v)*(gh-4)) for i, v in enumerate(self.hist)]
             d.polygon(pts + [(pts[-1][0], gy+gh-1), (pts[0][0], gy+gh-1)], fill=(6, 40, 46))
-            d.line(pts, fill=th.CYAN, width=2)
-            ex, ey = pts[-1]; d.ellipse((ex-3, ey-3, ex+3, ey+3), fill=th.INK)
+            d.line(pts, fill=color, width=2)
+            ex, ey = pts[-1]; d.ellipse((ex-3, ey-3, ex+3, ey+3), fill=color)
         else:
             d.rectangle((gx, gy, gx+gw, gy+gh), outline=th.GRID)
 
@@ -586,17 +666,21 @@ class HeroGraph(Gauge):
 GAUGE_STYLES = {"hero": HeroGraph, "arc": ArcGauge}
 
 class StatsRow(Widget):
-    """two labelled values side by side: pairs = [(label, key), ...]."""
+    """Two labelled values; optional third tuple item names a signal-quality metric."""
     def __init__(self, app, y, pairs):
         super().__init__(app); self.y = y; self.pairs = pairs; self.vals = {}
     def wire(self):
-        for _, key in self.pairs:
+        for pair in self.pairs:
+            key = pair[1]
             self._sub(key, (lambda k: (lambda v: self.vals.__setitem__(k, v)))(key))
     def draw(self, d, th):
-        for lx, (label, key) in zip((44, 140), self.pairs):
+        for lx, pair in zip((44, 140), self.pairs):
+            label, key = pair[:2]
+            quality_metric = pair[2] if len(pair) > 2 else None
             v = self.vals.get(key)
             d.text((lx, self.y), label, font=th.mono[11], fill=th.DIM)
-            d.text((lx, self.y+13), str(v) if v is not None else "--", font=th.mono[15], fill=th.INK)
+            color = signal_color(th, quality_metric, v) if quality_metric else th.INK
+            d.text((lx, self.y+13), str(v) if v is not None else "--", font=th.mono[15], fill=color)
 
 class InfoPanel(Widget):
     """titled panel: one big id field + up to 3 mini-cells. cells=[(label,key)]."""
@@ -767,9 +851,12 @@ class Confirm:
     def draw(self, d, th):
         d.rectangle((0, 0, W-1, H-1), fill=th.BG)
         d.rounded_rectangle((20, 96, W-20, 236), radius=10, fill=th.PANEL, outline=th.BTN_BD)
-        yy = 118
-        for ln in textwrap.wrap(self.msg, 24):
-            ctext(d, W/2, yy, ln, th.mono[12], th.INK); yy += 18
+        font = th.mono[12]
+        lines = wrap_text_pixels(d, self.msg, font, W-64)
+        line_h = 18
+        yy = max(108, int((108 + 180 - len(lines) * line_h) / 2))
+        for ln in lines:
+            ctext(d, W/2, yy, ln, font, th.INK); yy += line_h
         d.rounded_rectangle(self.cancel, radius=8, fill=th.BTN, outline=th.BTN_BD)
         ctext(d, (self.cancel[0]+self.cancel[2])/2, self.cancel[1]+8,
               self.cancel_label, th.bold[12], th.DIM)
@@ -904,8 +991,9 @@ class SignalPage(MetricPage):
     HEADER = dict(title="sim.carrier", badge="sim.slot", right="net.mode",
                   flash="signal.rsrp", prefix="SIM")
     GAUGE  = dict(value="signal.rsrp", level="signal.level",
-                  series="signal.rsrp", unit="dBm  RSRP")
-    STATS  = [("RSRQ", "signal.rsrq"), ("SINR", "signal.sinr")]
+                  series="signal.rsrp", unit="dBm  RSRP", quality_metric="rsrp")
+    STATS  = [("RSRQ", "signal.rsrq", "rsrq"),
+              ("SINR", "signal.sinr", "sinr")]
     PANEL  = ("SERVING CELL", "CELL", "cell.id",
               [("BAND", "cell.band"), ("FREQ", "cell.freq"), ("BW", "cell.bw")])
 
@@ -941,11 +1029,13 @@ class EthernetPage(MetricPage):
               [("PORT", "eth.port"), ("CLIENTS", "eth.clients"), ("PROTO", "eth.proto")])
 
 class SpeedtestPanel(Widget):
-    KEYS = ("speed.running", "speed.phase", "speed.error", "speed.down",
+    KEYS = ("speed.running", "speed.phase", "speed.error", "speed.engine", "speed.down",
             "speed.up", "speed.latency", "speed.jitter")
-    BUTTON = (28, 246, W-28, 286)
+    QUICK_BUTTON = (8, 246, 115, 286)
+    FULL_BUTTON = (125, 246, W-8, 286)
     PHASES = {"starting": "正在准备…", "download": "正在测试下载…",
               "upload": "正在测试上传…", "latency": "正在测试延迟…",
+              "speedtestnet": "正在进行完整测速…",
               "done": "测速完成", "error": "测速失败", "idle": "准备就绪"}
 
     def __init__(self, app):
@@ -963,12 +1053,22 @@ class SpeedtestPanel(Widget):
     def running(self): return bool(self.vals.get("speed.running"))
 
     def on_touch(self, x, y):
-        x0, y0, x1, y1 = self.BUTTON
-        if not (x0 <= x <= x1 and y0 <= y <= y1): return False
+        engine = None
+        for button, value in ((self.QUICK_BUTTON, "cloudflare"),
+                              (self.FULL_BUTTON, "speedtest-net")):
+            x0, y0, x1, y1 = button
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                engine = value; break
+        if engine is None: return False
         if self.running(): return True
+        if engine == "speedtest-net":
+            message = "完整测速流量较大\n可能使用数百 MB\n确定开始？"
+        else:
+            message = "快速测速约使用 22 MB 流量，确定开始？"
         self.app.open_modal(Confirm(
-            self.app, "约使用 22 MB 流量，开始测速？",
-            self.app.start_speedtest, cancel_label="取消", ok_label="开始"))
+            self.app, message,
+            lambda: self.app.start_speedtest(engine),
+            cancel_label="取消", ok_label="开始"))
         return True
 
     def draw(self, d, th):
@@ -977,6 +1077,9 @@ class SpeedtestPanel(Widget):
         error = str(self.vals.get("speed.error") or "")
         status = self.PHASES.get(phase, "测速中…" if running else "准备就绪")
         if error: status = error[:28]
+        engine = self.vals.get("speed.engine") or "cloudflare"
+        engine_label = "完整测速" if engine == "speedtest-net" else "快速测速"
+        if not error: status = engine_label + " · " + status
         ctext(d, W/2, 34, status, th.mono[11], th.CYAN if running else th.DIM)
 
         ctext(d, W/2, 57, "下载", th.bold[12], th.DIM)
@@ -995,12 +1098,13 @@ class SpeedtestPanel(Widget):
             ctext(d, (x0+x1)/2, y0+27, value, th.mono[15], th.INK)
             ctext(d, (x0+x1)/2, y0+48, unit, th.mono[9], th.CYAN)
 
-        label = "测速中，请稍候" if running else ("重新测速" if
-                self.vals.get("speed.down") is not None else "开始测速")
-        d.rounded_rectangle(self.BUTTON, radius=11, fill=th.BTN,
-                            outline=th.DIM if running else th.CYAN, width=1)
-        ctext(d, W/2, self.BUTTON[1]+11, label, th.bold[12],
-              th.DIM if running else th.CYAN)
+        for button, label in ((self.QUICK_BUTTON, "快速测速"),
+                              (self.FULL_BUTTON, "完整测速")):
+            d.rounded_rectangle(button, radius=11, fill=th.BTN,
+                                outline=th.DIM if running else th.CYAN, width=1)
+            ctext(d, (button[0]+button[2])/2, button[1]+11,
+                  "测速中" if running else label, th.bold[12],
+                  th.DIM if running else th.CYAN)
 
 class SpeedtestPage(Page):
     title = "Speedtest"
@@ -1102,8 +1206,8 @@ class App:
     def open_modal(self, m): self.modal = m; self.wake.set()
     def close_modal(self): self.modal = None; self.wake.set()
     def request_toggle(self): self._toggle_req.set()      # menu path to the stock-UI toggle
-    def start_speedtest(self):
-        return self.speedtest_source.start() if self.speedtest_source else False
+    def start_speedtest(self, engine="cloudflare"):
+        return self.speedtest_source.start(engine) if self.speedtest_source else False
 
     # ---- settings effects ----
     def gauge_cls(self):                                 # selected hero style; junk value -> Hero
@@ -1367,6 +1471,7 @@ MOCK_DATA = {"sim.carrier":"T-Mobile","sim.slot":"1","net.mode":"NR5G-SA",
              "eth.ip":"192.168.8.1","eth.rx":"0 KB/s","eth.tx":"0 KB/s","eth.rxn":0,
              "eth.clients":0,"eth.proto":"static",
              "speed.running":False,"speed.phase":"done","speed.error":"",
+             "speed.engine":"speedtest-net",
              "speed.down":128.6,"speed.up":18.4,"speed.latency":31.2,"speed.jitter":5.1}
 
 

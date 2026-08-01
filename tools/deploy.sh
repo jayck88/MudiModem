@@ -58,6 +58,10 @@ ssh -o BatchMode=yes "root@$HOST" 'cat > /usr/share/oui/menu.d/mudimodem-speedte
   < src/menu/mudimodem-speedtest.json
 ssh -o BatchMode=yes "root@$HOST" 'mkdir -p /usr/lib/mudimodem && cat > /usr/lib/mudimodem/mudimodem-speedtest.py && chmod 0755 /usr/lib/mudimodem/mudimodem-speedtest.py' \
   < tools/mudimodem-speedtest.py
+ssh -o BatchMode=yes "root@$HOST" 'cat > /usr/lib/mudimodem/speedtest-go && chmod 0755 /usr/lib/mudimodem/speedtest-go' \
+  < third_party/speedtest-go/v1.7.10/speedtest-go
+ssh -o BatchMode=yes "root@$HOST" 'mkdir -p /usr/share/licenses/mudimodem && cat > /usr/share/licenses/mudimodem/speedtest-go-LICENSE' \
+  < third_party/speedtest-go/v1.7.10/LICENSE
 echo "speedtest chunk + menu + runner deployed"
 
 if [ -f src/sbin/mudimodem-speedtestd ]; then
@@ -195,6 +199,8 @@ ssh -o BatchMode=yes "root@$HOST" 'f=/etc/sysupgrade.conf; touch "$f"; for p in 
   /www/views/gl-sdk4-ui-mudimodem-speedtest.common.js.gz \
   /usr/share/oui/menu.d/mudimodem-speedtest.json \
   /usr/lib/mudimodem/mudimodem-speedtest.py \
+  /usr/lib/mudimodem/speedtest-go \
+  /usr/share/licenses/mudimodem/speedtest-go-LICENSE \
   /usr/sbin/mudimodem-speedtestd \
   /etc/init.d/mudimodem-speedtestd \
   /etc/mudimodem/version.json \

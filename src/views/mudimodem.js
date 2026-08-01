@@ -284,9 +284,9 @@ module.exports = {
       if (/LTE/.test(m)) return "LTE";
       return null;
     },
-    rsrpQ() { return this.qFromLevel(this.serving.rsrp_level); },
-    sinrQ() { return this.qFromLevel(this.serving.sinr_level); },
-    rsrqQ() { return this.qFromLevel(this.serving.rsrq_level); },
+    rsrpQ() { return this.signalQuality("rsrp", this.serving.rsrp); },
+    sinrQ() { return this.signalQuality("sinr", this.serving.sinr); },
+    rsrqQ() { return this.signalQuality("rsrq", this.serving.rsrq); },
     facts() {
       var c = this.serving, out = [];
       var push = function (k, v) { if (v !== undefined && v !== null && v !== "") out.push([k, v]); };
@@ -406,13 +406,20 @@ module.exports = {
       }
       return /^zh([_-]|$)/i.test(String(lang || "")) ? zh : en;
     },
-    qFromLevel(lvl) {
-      return ({ 1: "poor", 2: "fair", 3: "good", 4: "excellent" })[lvl] || "none";
+    signalQuality(metric, value) {
+      if (value === undefined || value === null || value === "" ||
+          !isFinite(Number(value))) return "none";
+      var v = Number(value);
+      if ((metric === "rsrp" || metric === "rsrq") && v === 0) return "none";
+      if (metric === "rsrp") return v >= -90 ? "good" : (v >= -100 ? "average" : "poor");
+      if (metric === "sinr") return v >= 13 ? "good" : (v >= 5 ? "average" : "poor");
+      if (metric === "rsrq") return v >= -10 ? "good" : (v >= -15 ? "average" : "poor");
+      return "none";
     },
     qColor(q) {
       return ({
-        poor: "var(--error)", fair: "var(--warning)", good: "var(--info-hover)",
-        excellent: "var(--success)", none: "var(--text-hint)"
+        poor: "var(--error)", average: "var(--warning)",
+        good: "var(--success)", none: "var(--text-hint)"
       })[q];
     },
     plmnName(mcc, mnc) {
@@ -1763,6 +1770,20 @@ module.exports = {
             }))
           ])
         ]));
+        kids.push(h("div", { staticClass: "mm-kv" }, [
+          h("label", { staticClass: "mm-k" }, [
+            h("input", {
+              attrs: { type: "checkbox", disabled: !lc.enabled || !!self.lcdBusy },
+              domProps: { checked: !!lc.stay_awake_charging },
+              on: { change: function (e) {
+                self.applyLcd({ stay_awake_charging: !!(e.target && e.target.checked) });
+              } }
+            }),
+            " Keep screen on while charging"
+          ])
+        ]));
+        kids.push(h("div", { staticClass: "mm-note" },
+          "When disabled, the screen timeout also applies while external power is connected."));
         var PG = [["0", "Signal"], ["1", "Speedtest"], ["2", "WiFi"],
                   ["3", "System"], ["4", "Ethernet"]];
         kids.push(h("div", { staticClass: "mm-kv" }, [
@@ -2117,10 +2138,14 @@ module.exports = {
           this.slotCards.map(function (c) { return self.renderSlotCard(h, c); })),
         this.renderFailoverCard(h),
         h("div", { staticClass: "mm-hint", staticStyle: { marginTop: "9px" } },
-          "DSDS: both SIMs stay registered; exactly one carries data at a time. " +
-          "The selected slot and the data-carrying slot can differ during failover — " +
-          "both facts are shown above. (AT users: sub_id must follow the active " +
-          "subscription; sub_id=0 answers for the wrong SIM.)")
+          this.mmText(
+            "DSDS: both SIMs stay registered; exactly one carries data at a time. " +
+              "The selected slot and the data-carrying slot can differ during failover — " +
+              "both facts are shown above. (AT users: sub_id must follow the active " +
+              "subscription; sub_id=0 answers for the wrong SIM.)",
+            "DSDS：两张 SIM 卡都可保持网络注册，但同一时间只有一张承载数据。" +
+              "故障切换期间，选中的卡槽可能与实际承载数据的卡槽不同，上方会同时显示这两种状态。" +
+              "（使用 AT 命令时：sub_id 必须对应当前活动的 SIM 订阅；使用 sub_id=0 会读取到错误 SIM 的响应。）"))
       ]);
     },
 
@@ -2701,8 +2726,14 @@ module.exports = {
       var gate = null;
       if (interactive && !this.ratActive(group)) {
         var need = group === "nsa" ? "Auto" : (group === "LTE" ? "Auto or 4G only" : "Auto or 5G only");
+        var modeZh = ({ NR5G: "仅 5G", LTE: "仅 4G", AUTO: "自动" })[this.selMode] || this.selMode;
+        var needZh = group === "nsa" ? "自动模式" :
+          (group === "LTE" ? "自动或仅 4G 模式" : "自动或仅 5G 模式");
         gate = h("div", { staticClass: "mm-gate" },
-          "Off under " + this.selMode + " mode - these won't apply. Set mode to " + need + " to use them.");
+          this.mmText(
+            "Off under " + this.selMode + " mode - these won't apply. Set mode to " + need + " to use them.",
+            "在“" + modeZh + "”模式下已停用——这些频段设置不会生效。请切换到“" +
+              needZh + "”后再使用。"));
       }
       return h("div", { staticClass: "mm-grp" + (gate ? " mm-grp-off" : ""), key: group }, [
         h("div", { staticClass: "mm-grp-h" }, [
@@ -2753,6 +2784,7 @@ module.exports = {
     // Confirm-or-revert banner (design C1: inline, on the tab that caused it).
     renderRevert(h) {
       var self = this, p = this.pending;
+      var zh = this.mmText("en", "zh") === "zh";
       if (p.done) {
         var doneMsg = p.reverting ? "Reverting..." :
           (p.reverted ? (p.kind === "cell" ? "Reverted - cell lock removed." : "Reverted - restored your previous bands.") : "");
@@ -2791,18 +2823,25 @@ module.exports = {
       // { rat, pci, freq } for a cell lock).
       var a = p.applied || {}, bits = [];
       if (p.kind === "cell") {
-        bits.push((a.rat === "4g" ? "LTE" : "5G") + " cell PCI " + a.pci + " / ARFCN " + a.freq);
+        bits.push((a.rat === "4g" ? "LTE" : "5G") +
+          (zh ? " 小区 PCI " : " cell PCI ") + a.pci + " / ARFCN " + a.freq);
       } else {
-        if (a.mode) bits.push("mode " + a.mode);
+        if (a.mode) bits.push((zh ? "网络模式 " : "mode ") + a.mode);
         if (a.sa) bits.push("5G-SA " + a.sa.split(":").map(function (b) { return "n" + b; }).join(" "));
         if (a.nsa) bits.push("5G-NSA " + a.nsa.split(":").map(function (b) { return "n" + b; }).join(" "));
         if (a.lte) bits.push("LTE " + a.lte.split(":").map(function (b) { return "B" + b; }).join(" "));
       }
       var pct = Math.max(0, Math.min(100, (p.remaining / p.window) * 100));
+      var summary = bits.join("; ") || (zh ? "频段更改" : "band change");
       return h("div", { staticClass: "mm-revert" }, [
         h("div", { staticClass: "mm-revert-row" }, [
-          h("span", [
-            "Applied ", h("b", bits.join("; ") || "band change"),
+          h("span", zh ? [
+            "已应用 ", h("b", summary),
+            "。若不选择“保留”，将在 ",
+            h("b", { staticClass: "mm-cd" }, String(p.remaining) + " 秒"),
+            "后自动恢复；请观察上方曲线。"
+          ] : [
+            "Applied ", h("b", summary),
             ". Reverting in ", h("b", { staticClass: "mm-cd" }, String(p.remaining) + "s"),
             " unless you keep it - watch the trace above."
           ]),

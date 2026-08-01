@@ -135,6 +135,11 @@ test("band-state legend keeps policy and selection meanings distinct", () => {
 
 test("LCD page options and takeover guidance are translated", () => {
   const i18n = load("zh-CN");
+  assert.equal(i18n.t("Keep screen on while charging"), "充电时保持亮屏");
+  assert.equal(
+    i18n.t("When disabled, the screen timeout also applies while external power is connected."),
+    "关闭后，即使接入外部电源也会按设定时间息屏。"
+  );
   assert.equal(i18n.t("Signal"), "蜂窝信号");
   assert.equal(i18n.t("WiFi"), "无线网络");
   assert.equal(i18n.t("Ethernet"), "以太网");

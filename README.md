@@ -67,6 +67,21 @@ tab makes the split the stock UI hides plainly visible: the **selected** slot an
 slot can differ. Each card shows identity (hidden by default), APN with quick-pick suggestions, auth, IP
 type, and roaming state, with an editable dial profile, a one-click slot switch, and a failover summary.
 
+### 🚀 Speedtest
+
+Choose between two device-side test engines:
+
+- **Quick test · Cloudflare** — fixed-size, lower-data test used for manual and scheduled runs.
+- **Full test · Speedtest.net** — manual-only full test using the bundled MIT-licensed
+  [speedtest-go](https://github.com/showwin/speedtest-go) ARM64 client. It selects a
+  Speedtest.net server and typically consumes substantially more cellular data.
+
+Results from both engines share the same history chart, with an engine filter and the
+selected Speedtest.net server shown where available. Background scheduling always uses
+the smaller Cloudflare test. The optional 240×320 front-panel display also exposes
+separate **快速测速** and **完整测速** buttons, with a higher-data confirmation before
+starting the Speedtest.net engine.
+
 ---
 
 ## Installing it

@@ -247,6 +247,10 @@ ssh -o BatchMode=yes "root@$HOST" \
   || fail "speedtest menu json does not parse (would break ui.get_menu_list for EVERY page)"
 ssh -o BatchMode=yes "root@$HOST" 'test -x /usr/lib/mudimodem/mudimodem-speedtest.py' \
   || fail "speedtest runner script missing or not executable"
+ssh -o BatchMode=yes "root@$HOST" 'test -x /usr/lib/mudimodem/speedtest-go && /usr/lib/mudimodem/speedtest-go --version 2>&1 | grep -q "v1.7.10"' \
+  || fail "Speedtest.net engine missing, not executable, or wrong version"
+ssh -o BatchMode=yes "root@$HOST" 'test -s /usr/share/licenses/mudimodem/speedtest-go-LICENSE' \
+  || fail "speedtest-go license missing"
 
 STBODY=$(ssh -o BatchMode=yes "root@$HOST" \
   'curl -sk -H "Accept-Encoding: gzip" "https://127.0.0.1/views/gl-sdk4-ui-mudimodem-speedtest.common.js?_t=1" | gzip -dc')
@@ -256,6 +260,7 @@ printf '%s' "$STBODY" | node -e '
     if(!c||c.name!=="mudimodem-speedtest"){console.error("FAIL: speedtest chunk eval");process.exit(1);}
     if(typeof c.render!=="function"||c.template!==undefined){console.error("FAIL: not render-only");process.exit(1);}
     if(!/"run_speedtest"/.test(s)){console.error("FAIL: does not call run_speedtest");process.exit(1);}
+    if(!/speedtest-net/.test(s)||!/cloudflare/.test(s)){console.error("FAIL: dual engine choices missing");process.exit(1);}
     console.log("   speedtest chunk eval OK ->", c.name);
   })' || fail "speedtest chunk eval failed"
 

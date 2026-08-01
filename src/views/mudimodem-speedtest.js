@@ -15,27 +15,53 @@ module.exports = (function () {
   "use strict";
 
   var IFACES = [["cellular", "Cellular"], ["wired", "Wired WAN"]];
+  var ENGINES = [["cloudflare", "Quick test · Cloudflare"],
+    ["speedtest-net", "Full test · Speedtest.net"]];
   var INTERVALS = [[1800, "30 min"], [3600, "1 hour"], [7200, "2 hours"],
     [21600, "6 hours"], [43200, "12 hours"], [86400, "24 hours"]];
   var PHASE_TEXT = { download: "Testing download…", upload: "Testing upload…",
-    latency: "Testing latency…" };
+    latency: "Testing latency…", speedtestnet: "Running Speedtest.net full test…" };
   function ifaceLabel(id) {
     for (var i = 0; i < IFACES.length; i++) if (IFACES[i][0] === id) return IFACES[i][1];
     return "—";
+  }
+  function engineLabel(id) {
+    for (var i = 0; i < ENGINES.length; i++) if (ENGINES[i][0] === id) return ENGINES[i][1];
+    return id === "speedtest-net" ? "Full test · Speedtest.net" : "Quick test · Cloudflare";
+  }
+  function signalQuality(metric, value) {
+    if (value === undefined || value === null || value === "" ||
+        !isFinite(Number(value))) return "none";
+    var v = Number(value);
+    if ((metric === "rsrp" || metric === "rsrq") && v === 0) return "none";
+    if (metric === "rsrp") return v >= -90 ? "good" : (v >= -100 ? "average" : "poor");
+    if (metric === "sinr") return v >= 13 ? "good" : (v >= 5 ? "average" : "poor");
+    if (metric === "rsrq") return v >= -10 ? "good" : (v >= -15 ? "average" : "poor");
+    return "none";
+  }
+  function signalColor(q) {
+    return ({ poor: "var(--error)", average: "var(--warning)",
+      good: "var(--success)", none: "var(--text-hint)" })[q];
   }
   // Shared label+value rows for a result record `r` -- used by both the
   // graph's hover tooltip and the latest-result panel, so the field list and
   // formatting (units, band prefix, — for null) live in exactly one place.
   function resultDetailRows(r) {
-    return [
+    var rows = [
+      ["Test engine", engineLabel(r.engine || "cloudflare")],
       ["Latency", r.latency_ms == null ? "—" : r.latency_ms + " ms (±" + (r.jitter_ms == null ? "—" : r.jitter_ms) + ")"],
       ["Carrier", (r.carrier || "—") + " · SIM " + (r.slot == null ? "—" : r.slot)],
       ["Band", r.band == null ? "—" : (r.mode && /NR5G/.test(r.mode) ? "n" : "B") + r.band],
       ["Cell", r.cell_id == null ? "—" : r.cell_id],
-      ["RSRP", r.rsrp == null ? "—" : r.rsrp + " dBm"],
-      ["SINR", r.sinr == null ? "—" : r.sinr + " dB"],
-      ["RSRQ", r.rsrq == null ? "—" : r.rsrq + " dB"]
+      ["RSRP", r.rsrp == null ? "—" : r.rsrp + " dBm", signalQuality("rsrp", r.rsrp)],
+      ["SINR", r.sinr == null ? "—" : r.sinr + " dB", signalQuality("sinr", r.sinr)],
+      ["RSRQ", r.rsrq == null ? "—" : r.rsrq + " dB", signalQuality("rsrq", r.rsrq)]
     ];
+    if ((r.engine || "cloudflare") === "speedtest-net") {
+      rows.splice(2, 0, ["Test server",
+        [r.server_sponsor, r.server_name, r.server_country].filter(Boolean).join(" · ") || "—"]);
+    }
+    return rows;
   }
 
   var component = {
@@ -48,7 +74,9 @@ module.exports = (function () {
         results: [], resultsLoading: true, resultsErr: "",
         ifaces: null, ifacesErr: "",
         runIface: "cellular",
+        runEngine: "cloudflare",
         filterIface: "cellular",
+        filterEngine: "all",
         status: { running: false },
         lastResult: null,
         statusPoll: null,
@@ -60,8 +88,10 @@ module.exports = (function () {
 
     computed: {
       filtered: function () {
-        var f = this.filterIface;
-        return this.results.filter(function (r) { return r.iface === f; });
+        var f = this.filterIface, e = this.filterEngine;
+        return this.results.filter(function (r) {
+          return r.iface === f && (e === "all" || (r.engine || "cloudflare") === e);
+        });
       }
     },
 
@@ -161,12 +191,19 @@ module.exports = (function () {
       runTest: function () {
         var self = this;
         if (this.status.running) return;
-        this.status = { running: true, phase: "download", iface: this.runIface };
-        this.rpc("run_speedtest", { iface: this.runIface })
+        this.status = { running: true,
+          phase: this.runEngine === "speedtest-net" ? "speedtestnet" : "download",
+          iface: this.runIface, engine: this.runEngine };
+        this.rpc("run_speedtest", { iface: this.runIface, engine: this.runEngine })
           .then(function (r) {
             if (r && r.error === "iface_down") {
               self.status = { running: false, phase: "error",
                 message: (self.runIface === "cellular" ? "Cellular" : "Wired WAN") + " is not connected" };
+              return;
+            }
+            if (r && r.error === "engine_unavailable") {
+              self.status = { running: false, phase: "error",
+                message: "Speedtest.net engine is not installed" };
               return;
             }
             if (r && r.error) { self.status = { running: false, phase: "error", message: r.error }; return; }
@@ -206,6 +243,13 @@ module.exports = (function () {
           var down = self.ifaces && self.ifaces[i[0]] && !self.ifaces[i[0]].up;
           return h("option", { attrs: { value: i[0] }, key: i[0] }, i[1] + (down ? " (not connected)" : ""));
         }));
+        var engineSel = h("select", {
+          domProps: { value: this.runEngine },
+          attrs: { disabled: this.status.running },
+          on: { change: function (ev) { self.runEngine = ev.target.value; } }
+        }, ENGINES.map(function (e) {
+          return h("option", { attrs: { value: e[0] }, key: e[0] }, e[1]);
+        }));
         var runBtn = h("button", {
           staticClass: "mms-btn primary",
           attrs: { disabled: this.status.running },
@@ -215,7 +259,14 @@ module.exports = (function () {
           ? h("span", { staticClass: "mms-err" }, this.status.message) : null;
         var ifaceErr = this.ifacesErr
           ? h("span", { staticClass: "mms-err" }, "Couldn't check interfaces: " + this.ifacesErr) : null;
-        return h("div", { staticClass: "mms-controls" }, [ifaceSel, runBtn, err, ifaceErr].filter(Boolean));
+        var controls = h("div", { staticClass: "mms-controls" },
+          [ifaceSel, engineSel, runBtn, err, ifaceErr].filter(Boolean));
+        var note = this.runEngine === "speedtest-net"
+          ? h("div", { staticClass: "mms-engine-note" },
+            "Speedtest.net full test uses substantially more data and is manual only.")
+          : h("div", { staticClass: "mms-engine-note" },
+            "Cloudflare quick test uses about 20 MB down + 2 MB up.");
+        return h("div", [controls, note]);
       },
       renderSchedule: function (h) {
         var self = this;
@@ -226,7 +277,7 @@ module.exports = (function () {
             domProps: { checked: this.schedule.enabled },
             on: { change: function (ev) { self.setSchedule(ev.target.checked, self.schedule.interval_seconds); } }
           }),
-          "Automatic background tests"
+          "Automatic background tests (Cloudflare only)"
         ]);
         var sel = h("select", {
           attrs: { disabled: !this.schedule.enabled },
@@ -256,11 +307,14 @@ module.exports = (function () {
         return h("div", { staticClass: "mms-card" }, [
           h("div", { staticClass: "mms-latest-head" }, [
             h("span", { staticClass: "mms-title" }, "Latest result"),
-            h("span", { staticClass: "mms-latest-when" }, ifaceLabel(r.iface) + " · " + this.clock(r.t))
+            h("span", { staticClass: "mms-latest-when" },
+              engineLabel(r.engine || "cloudflare") + " · " + ifaceLabel(r.iface) + " · " + this.clock(r.t))
           ]),
           big,
-          h("div", {}, rows.map(function (row) {
-            return h("div", { staticClass: "mms-tip-row" }, [h("span", row[0]), h("b", row[1])]);
+          h("div", { staticClass: "mms-latest-details" }, rows.map(function (row) {
+            return h("div", { staticClass: "mms-latest-detail-row" },
+              [h("span", row[0]), h("b",
+                { style: row[2] ? { color: signalColor(row[2]) } : {} }, row[1])]);
           }))
         ]);
       },
@@ -376,7 +430,10 @@ module.exports = (function () {
           tip = h("div", { staticClass: "mms-tip" }, [
             h("div", { staticClass: "t" }, this.clock(r.t) + (this.pinned != null ? " · pinned" : ""))
           ].concat(rows.map(function (row) {
-            return h("div", { staticClass: "mms-tip-row" }, [h("span", row[0]), h("b", row[1])]);
+            return h("div", { staticClass: "mms-tip-row" }, [
+              h("span", row[0]),
+              h("b", { style: row[2] ? { color: signalColor(row[2]) } : {} }, row[1])
+            ]);
           })));
         }
 
@@ -396,6 +453,7 @@ module.exports = (function () {
           '.mms-btn.primary{background:var(--primary);color:#fff;border-color:var(--primary)}' +
           '.mms-btn:disabled{opacity:.6;cursor:default}' +
           '.mms-err{color:var(--error);font-size:12px}' +
+          '.mms-engine-note{color:var(--text-hint);font-size:11px;margin-top:7px}' +
           '.mms-sched{display:flex;align-items:center;gap:10px;margin-top:10px;font-size:12px}' +
           '.mms-sched-toggle{display:flex;align-items:center;gap:6px;cursor:pointer}' +
           '.mms-empty{padding:24px 0;text-align:center;color:var(--text-hint);font-size:12.5px}' +
@@ -412,7 +470,11 @@ module.exports = (function () {
           '.mms-latest-big{display:flex;gap:22px;margin-bottom:10px;flex-wrap:wrap}' +
           '.mms-latest-metric{display:flex;flex-direction:column}' +
           '.mms-latest-metric .v{font-size:22px;font-weight:700;color:var(--text-title);line-height:1.15}' +
-          '.mms-latest-metric .u{font-size:10.5px;color:var(--text-badge)}';
+          '.mms-latest-metric .u{font-size:10.5px;color:var(--text-badge)}' +
+          '.mms-latest-details{display:flex;flex-direction:column;align-items:flex-start}' +
+          '.mms-latest-detail-row{display:flex;align-items:baseline;justify-content:flex-start;gap:14px;font-size:11.5px;padding:1px 0}' +
+          '.mms-latest-detail-row span{flex:0 0 96px;color:var(--text-regular)}' +
+          '.mms-latest-detail-row b{font-weight:600;color:var(--text-title);text-align:left}';
         var el = document.createElement("style");
         el.id = this.styleId; el.textContent = css;
         document.head.appendChild(el);
@@ -428,12 +490,18 @@ module.exports = (function () {
           domProps: { value: this.filterIface },
           on: { change: function (ev) { self.filterIface = ev.target.value; } }
         }, IFACES.map(function (i) { return h("option", { attrs: { value: i[0] }, key: i[0] }, i[1]); }));
+        var engineFilterSel = h("select", {
+          domProps: { value: this.filterEngine },
+          on: { change: function (ev) { self.filterEngine = ev.target.value; } }
+        }, [["all", "All engines"]].concat(ENGINES).map(function (e) {
+          return h("option", { attrs: { value: e[0] }, key: e[0] }, e[1]);
+        }));
         return h("div", { staticClass: "mms" }, [
           h("div", { staticClass: "mms-card" }, [head, this.renderControls(h), this.renderSchedule(h)]),
           this.renderLatestResult(h),
           h("div", { staticClass: "mms-card" }, [
             h("div", { staticClass: "mms-controls" }, [
-              h("span", "History"), ifaceFilterSel,
+              h("span", "History"), ifaceFilterSel, engineFilterSel,
               h("button", { staticClass: "mms-btn", on: { click: function () { self.clearHistory(); } } }, "Clear history")
             ]),
             this.renderGraph(h)

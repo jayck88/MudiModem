@@ -27,6 +27,34 @@ def all_bg(img):
     return bool((np.asarray(img) == mudi.Theme.BG).all())
 
 
+class TestSignalQualityColors(unittest.TestCase):
+    def test_thresholds_match_web_ui(self):
+        cases = (
+            ("rsrp", -90, "good"), ("rsrp", -91, "average"),
+            ("rsrp", -100, "average"), ("rsrp", -101, "poor"),
+            ("sinr", "13 dB", "good"), ("sinr", "5 dB", "average"),
+            ("sinr", "4 dB", "poor"),
+            ("rsrq", "-10 dB", "good"), ("rsrq", "-15 dB", "average"),
+            ("rsrq", "-16 dB", "poor"),
+        )
+        for metric, value, expected in cases:
+            with self.subTest(metric=metric, value=value):
+                self.assertEqual(mudi.signal_quality(metric, value), expected)
+
+    def test_missing_or_invalid_data_is_neutral(self):
+        for value in (None, "", "--", "unknown"):
+            with self.subTest(value=value):
+                self.assertEqual(mudi.signal_quality("rsrp", value), "none")
+                self.assertEqual(mudi.signal_color(mudi.Theme, "rsrp", value),
+                                 mudi.Theme.DIM)
+
+    def test_signal_page_opted_into_metric_colors(self):
+        self.assertEqual(mudi.SignalPage.GAUGE["quality_metric"], "rsrp")
+        self.assertEqual(mudi.SignalPage.STATS,
+                         [("RSRQ", "signal.rsrq", "rsrq"),
+                          ("SINR", "signal.sinr", "sinr")])
+
+
 class TestStyleRegistry(unittest.TestCase):
     def test_registry_order_drives_the_stepper(self):
         self.assertEqual(list(mudi.GAUGE_STYLES), ["hero", "arc"])
@@ -932,6 +960,7 @@ class TestSpeedtestSource(unittest.TestCase):
             src.poll()
             self.assertFalse(src._last["speed.running"])
             self.assertEqual(src._last["speed.phase"], "done")
+            self.assertEqual(src._last["speed.engine"], "cloudflare")
             self.assertEqual(src._last["speed.down"], 128.6)
             self.assertEqual(src._last["speed.up"], 18.4)
 
@@ -960,7 +989,7 @@ class TestSpeedtestSource(unittest.TestCase):
             self.assertTrue(src._last["speed.running"])
             self.assertIsNone(src._last["speed.down"])
 
-    def test_start_uses_the_shared_cellular_runner_and_clears_old_values(self):
+    def test_quick_start_uses_the_shared_cellular_runner_and_clears_old_values(self):
         with tempfile.TemporaryDirectory() as d:
             src = mudi.SpeedtestSource(os.path.join(d, "status.json"),
                                        os.path.join(d, "history.jsonl"),
@@ -970,12 +999,27 @@ class TestSpeedtestSource(unittest.TestCase):
                 self.assertTrue(src.start())
             popen.assert_called_once_with(
                 ["python3", "/shared/runner.py", "--trigger", "manual",
-                 "--iface", "cellular"],
+                 "--iface", "cellular", "--engine", "cloudflare"],
                 stdout=mudi.subprocess.DEVNULL, stderr=mudi.subprocess.DEVNULL,
                 start_new_session=True)
             self.assertTrue(src._last["speed.running"])
             self.assertEqual(src._last["speed.phase"], "starting")
+            self.assertEqual(src._last["speed.engine"], "cloudflare")
             self.assertIsNone(src._last["speed.down"])
+
+    def test_full_start_passes_speedtest_net_engine(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = mudi.SpeedtestSource(os.path.join(d, "status.json"),
+                                       os.path.join(d, "history.jsonl"),
+                                       "/shared/runner.py")
+            with mock.patch.object(mudi.subprocess, "Popen") as popen:
+                self.assertTrue(src.start("speedtest-net"))
+            popen.assert_called_once_with(
+                ["python3", "/shared/runner.py", "--trigger", "manual",
+                 "--iface", "cellular", "--engine", "speedtest-net"],
+                stdout=mudi.subprocess.DEVNULL, stderr=mudi.subprocess.DEVNULL,
+                start_new_session=True)
+            self.assertEqual(src._last["speed.engine"], "speedtest-net")
 
 
 class TestSpeedtestPage(unittest.TestCase):
@@ -985,26 +1029,61 @@ class TestSpeedtestPage(unittest.TestCase):
         self.assertEqual(page.panel.vals["speed.down"], 128.6)
         self.assertEqual(page.panel.vals["speed.latency"], 31.2)
 
-    def test_start_button_opens_a_chinese_data_warning(self):
+    def test_quick_button_opens_its_chinese_data_warning(self):
         app = mudi.MockApp()
         page = mudi.SpeedtestPage(app)
         page.wire()
         page.panel.vals["speed.running"] = False
-        x0, y0, x1, y1 = page.panel.BUTTON
+        x0, y0, x1, y1 = page.panel.QUICK_BUTTON
         self.assertTrue(page.on_touch((x0+x1)/2, (y0+y1)/2))
         self.assertIsInstance(app.modal, mudi.Confirm)
         self.assertIn("22 MB", app.modal.msg)
         self.assertEqual(app.modal.cancel_label, "取消")
         self.assertEqual(app.modal.ok_label, "开始")
 
+    def test_full_button_opens_a_high_data_warning(self):
+        app = mudi.MockApp()
+        page = mudi.SpeedtestPage(app)
+        page.wire()
+        page.panel.vals["speed.running"] = False
+        x0, y0, x1, y1 = page.panel.FULL_BUTTON
+        self.assertTrue(page.on_touch((x0+x1)/2, (y0+y1)/2))
+        self.assertIsInstance(app.modal, mudi.Confirm)
+        self.assertIn("数百 MB", app.modal.msg)
+
     def test_running_test_consumes_the_button_touch_without_opening_modal(self):
         app = mudi.MockApp()
         page = mudi.SpeedtestPage(app)
         page.wire()
         page.panel.vals["speed.running"] = True
-        x0, y0, x1, y1 = page.panel.BUTTON
-        self.assertTrue(page.on_touch((x0+x1)/2, (y0+y1)/2))
-        self.assertIsNone(app.modal)
+        for button in (page.panel.QUICK_BUTTON, page.panel.FULL_BUTTON):
+            x0, y0, x1, y1 = button
+            self.assertTrue(page.on_touch((x0+x1)/2, (y0+y1)/2))
+            self.assertIsNone(app.modal)
+
+
+class TestConfirmLayout(unittest.TestCase):
+    def test_chinese_speedtest_warning_wraps_inside_the_modal(self):
+        from PIL import Image, ImageDraw
+        img = Image.new("RGB", (mudi.W, mudi.H), mudi.Theme.BG)
+        draw = ImageDraw.Draw(img)
+        font = mudi.Theme.mono[12]
+        lines = mudi.wrap_text_pixels(
+            draw, "完整测速可能使用数百 MB 流量，确定开始？",
+            font, mudi.W-64)
+        self.assertGreaterEqual(len(lines), 2)
+        self.assertTrue(all(
+            draw.textlength(line, font=font) <= mudi.W-64 for line in lines))
+        self.assertTrue(all(
+            not line.startswith(("，", "。", "！", "？")) for line in lines[1:]))
+
+    def test_mixed_latin_token_is_not_split_when_it_fits(self):
+        from PIL import Image, ImageDraw
+        draw = ImageDraw.Draw(Image.new("RGB", (mudi.W, mudi.H)))
+        lines = mudi.wrap_text_pixels(
+            draw, "完整测速 Speedtest.net 确定开始？",
+            mudi.Theme.mono[12], mudi.W-64)
+        self.assertTrue(any("Speedtest.net" in line for line in lines))
 
 
 if __name__ == "__main__":

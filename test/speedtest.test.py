@@ -48,6 +48,52 @@ class ParseArgs(unittest.TestCase):
         with self.assertRaises(SystemExit):
             st.parse_args(["--iface"])
 
+    def test_dual_engines_are_accepted_and_unknown_engine_is_refused(self):
+        self.assertEqual(st.parse_args([])["engine"], "cloudflare")
+        self.assertEqual(st.parse_args(["--engine", "speedtest-net"])["engine"], "speedtest-net")
+        with self.assertRaises(SystemExit):
+            st.parse_args(["--engine", "other"])
+
+
+class SpeedtestNet(unittest.TestCase):
+    PAYLOAD = {
+        "servers": [{
+            "id": "1839", "name": "Riverside, CA", "country": "United States",
+            "sponsor": "T-Mobile", "distance": 590.036,
+            "latency": 37062879, "jitter": 9502153,
+            "dl_speed": 5580569.222, "ul_speed": 3098994.463
+        }]
+    }
+
+    def test_json_is_normalized_to_shared_result_schema(self):
+        r = st.parse_speedtest_net(self.PAYLOAD)
+        self.assertEqual(r["down_mbps"], 44.6)
+        self.assertEqual(r["up_mbps"], 24.8)
+        self.assertEqual(r["latency_ms"], 37)
+        self.assertEqual(r["jitter_ms"], 10)
+        self.assertEqual(r["server_id"], "1839")
+        self.assertEqual(r["server_sponsor"], "T-Mobile")
+
+    def test_missing_or_incomplete_server_is_refused(self):
+        self.assertIsNone(st.parse_speedtest_net({}))
+        self.assertIsNone(st.parse_speedtest_net({"servers": [{}]}))
+
+    def test_runner_binds_source_and_parses_binary_output(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write("#!/bin/sh\nprintf '%s\\n' '" + json.dumps(self.PAYLOAD) + "'\n")
+            binary = f.name
+        os.chmod(binary, 0o755)
+        old_source = st.source_ipv4
+        st.source_ipv4 = lambda _dev: "192.0.2.4"
+        try:
+            result, err = st.run_speedtest_net("rmnet_data0", {
+                "speedtest_go": binary, "speedtest_net_timeout": 5})
+        finally:
+            st.source_ipv4 = old_source
+            os.remove(binary)
+        self.assertIsNone(err)
+        self.assertEqual(result["server_name"], "Riverside, CA")
+
 
 class ResolveIfaceFromDump(unittest.TestCase):
     # Real captured shapes (box, 2026-07-20) -- the cellular device index has
@@ -86,6 +132,23 @@ class ResolveIfaceFromDump(unittest.TestCase):
         dev, up = st.resolve_iface_from_dump(None, "cellular")
         self.assertIsNone(dev)
         self.assertFalse(up)
+
+    def test_source_ipv4_comes_from_matching_openwrt_interface(self):
+        dump = {"interface": [
+            {"interface": "lan", "l3_device": "br-lan",
+             "ipv4-address": [{"address": "192.168.8.1", "mask": 24}]},
+            {"interface": "modem_cpu", "l3_device": "rmnet_data0",
+             "ipv4-address": [{"address": "192.0.0.2", "mask": 27}]},
+        ]}
+        self.assertEqual(
+            st.source_ipv4_from_dump(dump, "rmnet_data0"), "192.0.0.2")
+
+    def test_source_ipv4_does_not_borrow_another_devices_address(self):
+        dump = {"interface": [
+            {"interface": "lan", "l3_device": "br-lan",
+             "ipv4-address": [{"address": "192.168.8.1", "mask": 24}]},
+        ]}
+        self.assertIsNone(st.source_ipv4_from_dump(dump, "rmnet_data0"))
 
 
 class LatencyStats(unittest.TestCase):
@@ -182,6 +245,7 @@ class MainEndToEnd(unittest.TestCase):
         r = lines[0]
         self.assertEqual(r["trigger"], "manual")
         self.assertEqual(r["iface"], "cellular")
+        self.assertEqual(r["engine"], "cloudflare")
         self.assertGreater(r["down_mbps"], 0)
         self.assertGreater(r["up_mbps"], 0)
         self.assertIsNotNone(r["latency_ms"])

@@ -954,6 +954,7 @@ end
 -- too long for a single $rpcRequest. Results persist in /etc/mudimodem (NOT
 -- /tmp, unlike the RF-history telemetry) so they survive a normal reboot.
 local SPEEDTEST_BIN      = os.getenv("MUDIMODEM_SPEEDTEST_BIN")      or "/usr/lib/mudimodem/mudimodem-speedtest.py"
+local SPEEDTEST_GO       = os.getenv("MUDIMODEM_SPEEDTEST_GO")       or "/usr/lib/mudimodem/speedtest-go"
 local SPEEDTEST_HIST     = os.getenv("MUDIMODEM_SPEEDTEST_HIST")     or "/etc/mudimodem/speedtests.jsonl"
 local SPEEDTEST_STATUS   = os.getenv("MUDIMODEM_SPEEDTEST_STATUS")   or "/tmp/mudimodem/speedtest-status.json"
 local SPEEDTEST_SCHEDULE = os.getenv("MUDIMODEM_ST_SCHEDULE")        or "/etc/mudimodem/speedtest-schedule.json"
@@ -1023,8 +1024,15 @@ end
 
 function M.run_speedtest(args)
   local iface = (args and args.iface) or "cellular"
+  local engine = (args and args.engine) or "cloudflare"
   if iface ~= "cellular" and iface ~= "wired" then
     return { error = "iface must be 'cellular' or 'wired'" }
+  end
+  if engine ~= "cloudflare" and engine ~= "speedtest-net" then
+    return { error = "engine must be 'cloudflare' or 'speedtest-net'" }
+  end
+  if engine == "speedtest-net" and not file_exists(SPEEDTEST_GO) then
+    return { error = "engine_unavailable", engine = engine }
   end
   local info = resolve_iface(iface)
   if not info.up or not info.device then
@@ -1035,10 +1043,12 @@ function M.run_speedtest(args)
   if st and st.running then return { running = true } end
 
   os.execute("mkdir -p /etc/mudimodem /tmp/mudimodem 2>/dev/null")
-  write_json_file(SPEEDTEST_STATUS, { running = true, phase = "starting", iface = iface })
+  write_json_file(SPEEDTEST_STATUS,
+                  { running = true, phase = "starting", iface = iface, engine = engine })
   local quoted_bin = "'" .. SPEEDTEST_BIN:gsub("'", "'\\''") .. "'"
-  os.execute("python3 " .. quoted_bin .. " --trigger manual --iface " .. iface .. " >/dev/null 2>&1 &")
-  return { started = true }
+  os.execute("python3 " .. quoted_bin .. " --trigger manual --iface " .. iface ..
+             " --engine " .. engine .. " >/dev/null 2>&1 &")
+  return { started = true, engine = engine }
 end
 
 function M.get_speedtest_status(args)
@@ -1048,6 +1058,7 @@ end
 function M.get_speedtest_history(args)
   local since = args and tonumber(args.since) or nil
   local iface = args and args.iface or nil
+  local engine = args and args.engine or nil
   local limit = args and tonumber(args.limit) or nil
   local out = {}
   local fh = io.open(SPEEDTEST_HIST, "r")
@@ -1056,7 +1067,11 @@ function M.get_speedtest_history(args)
       if #line > 1 then
         local ok, obj = pcall(cjson.decode, line)
         if ok and type(obj) == "table" and obj.t then
-          if (not since or obj.t > since) and (not iface or obj.iface == iface) then
+          local obj_engine = obj.engine or "cloudflare" -- pre-dual-engine history
+          if (not since or obj.t > since) and
+             (not iface or obj.iface == iface) and
+             (not engine or obj_engine == engine) then
+            obj.engine = obj_engine
             out[#out + 1] = obj
           end
         end
@@ -1429,6 +1444,7 @@ end
 local function snapshot_lcd()
   local out = { available = false, enabled = false, running = false,
                 brightness = 90, screen_timeout = 600, default_page = 0,
+                stay_awake_charging = true,
                 error = nil }
   if not lcd_available() then
     out.error = "no front panel on this device"
@@ -1440,6 +1456,8 @@ local function snapshot_lcd()
   out.brightness = tonumber(uci_get("mudi.main.brightness")) or 90
   out.screen_timeout = tonumber(uci_get("mudi.main.screen_timeout")) or 600
   out.default_page = tonumber(uci_get("mudi.main.default_page")) or 0
+  out.stay_awake_charging =
+    (tonumber(uci_get("mudi.main.stay_awake_charging")) or 1) ~= 0
   return out
 end
 
@@ -1472,9 +1490,16 @@ function M.set_lcd(args)
   if dp and dp == math.floor(dp) and dp >= 0 and dp <= 4 then
     uci_set_main("default_page", dp)
   end
+  if type(args.stay_awake_charging) == "boolean" then
+    uci_set_main("stay_awake_charging", args.stay_awake_charging and 1 or 0)
+  end
 
-  -- Nudge a running renderer to re-read uci (brightness/timeout live).
-  os.execute("pkill -HUP -f /usr/bin/mudi.py >/dev/null 2>&1")
+  -- Nudge only the renderer service to re-read uci.  A loose `pkill -f
+  -- /usr/bin/mudi.py` can also match its own intermediary shell on BusyBox and
+  -- fail to reach the long-running Python process, leaving the old timeout or
+  -- charging policy active until the next service restart.
+  os.execute("pids=$(pgrep -f '^python3 /usr/bin/mudi.py --service$'); " ..
+             "[ -z \"$pids\" ] || kill -HUP $pids >/dev/null 2>&1")
 
   if type(args.enabled) == "boolean" then
     uci_set_main("start_on_boot", args.enabled and 1 or 0)

@@ -1,0 +1,24 @@
+#!/bin/sh
+# Best-effort optional LCD dependency installer. Core web functions do not
+# depend on these packages. A log is written by postinst to /tmp.
+
+[ "$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)" = "240,320" ] || exit 0
+
+PACKAGES="python3-light python3-numpy python3-urllib python3-logging python3-ctypes python3-cffi python3-evdev libtiff6"
+missing=""
+for package in $PACKAGES; do
+  opkg list-installed 2>/dev/null | grep -q "^$package " || missing="$missing $package"
+done
+opkg list-installed 2>/dev/null | grep -q '^python3-pillow ' || missing="$missing python3-pillow"
+
+[ -n "$missing" ] || exit 0
+opkg update || exit 0
+for package in $missing; do
+  if [ "$package" = "python3-pillow" ]; then
+    opkg install --nodeps python3-pillow || true
+  else
+    opkg install "$package" || true
+  fi
+done
+
+exit 0

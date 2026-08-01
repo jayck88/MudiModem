@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+
+# Skip hardware probing when opkg is staging an offline root filesystem.
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+
+MODEL=$(cat /proc/device-tree/model 2>/dev/null | tr -d '\0')
+case "$MODEL" in
+  *E5800*) ;;
+  *)
+    echo "REFUSING: mudimodem-zh-cn supports only GL-E5800 (got: ${MODEL:-unknown})" >&2
+    exit 1
+    ;;
+esac
+
+# Release an existing watcher before its executable is replaced on upgrade.
+if [ -x /usr/bin/glbattlimit ]; then
+  /usr/bin/glbattlimit off 2>/dev/null || true
+fi
+
+exit 0

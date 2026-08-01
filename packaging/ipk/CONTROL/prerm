@@ -1,0 +1,33 @@
+#!/bin/sh
+
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+
+if [ -x /usr/bin/glbattlimit ]; then
+  /usr/bin/glbattlimit off 2>/dev/null || true
+fi
+/etc/init.d/glbattlimit disable 2>/dev/null || true
+/etc/init.d/mudimodem-collectd stop 2>/dev/null || true
+/etc/init.d/mudimodem-collectd disable 2>/dev/null || true
+/etc/init.d/mudimodem-speedtestd stop 2>/dev/null || true
+/etc/init.d/mudimodem-speedtestd disable 2>/dev/null || true
+/etc/init.d/mudi stop 2>/dev/null || true
+/etc/init.d/mudi disable 2>/dev/null || true
+/etc/init.d/mudi-watch stop 2>/dev/null || true
+/etc/init.d/mudi-watch disable 2>/dev/null || true
+/etc/init.d/gl_screen start 2>/dev/null || true
+
+if [ -f /etc/sysupgrade.conf ] && [ -f /usr/share/mudimodem/ipk-files.list ]; then
+  tmp=$(mktemp)
+  : > "$tmp"
+  while IFS= read -r line || [ -n "$line" ]; do
+    keep=1
+    while IFS= read -r path || [ -n "$path" ]; do
+      [ "$line" = "$path" ] && { keep=0; break; }
+    done < /usr/share/mudimodem/ipk-files.list
+    [ "$keep" -eq 1 ] && printf '%s\n' "$line" >> "$tmp"
+  done < /etc/sysupgrade.conf
+  cat "$tmp" > /etc/sysupgrade.conf
+  rm -f "$tmp"
+fi
+
+exit 0

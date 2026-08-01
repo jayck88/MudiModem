@@ -31,6 +31,8 @@ FILES="
 /usr/lib/mudimodem/mudimodem-at.py
 /usr/lib/mudimodem/mudimodem-lib
 /usr/lib/mudimodem/mudimodem-speedtest.py
+/usr/lib/mudimodem/speedtest-go
+/usr/share/licenses/mudimodem/speedtest-go-LICENSE
 /usr/sbin/mudimodem-speedtestd
 /etc/init.d/mudimodem-speedtestd
 /usr/sbin/mudimodem-revert

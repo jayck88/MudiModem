@@ -236,15 +236,24 @@ test('shows the active SIM when it IS registered, with carrier label', () => {
   assert.doesNotMatch(txt, /LTE FDD/, 'does not show slot-2');
 });
 
-test('quality colour comes from GL levels, mapped to GL ramp tokens', () => {
+test('quality colour comes from signal values using the shared three-colour thresholds', () => {
   const c = loadChunk();
   const vm = makeVm(c, LIVE);
-  // rsrp_level 3 -> good -> --info-hover ; sinr_level 2 -> fair -> --warning
+  assert.strictEqual(vm.signalQuality('rsrp', -89), 'good');
+  assert.strictEqual(vm.signalQuality('rsrp', -97), 'average');
+  assert.strictEqual(vm.signalQuality('rsrp', -101), 'poor');
+  assert.strictEqual(vm.signalQuality('sinr', 13), 'good');
+  assert.strictEqual(vm.signalQuality('sinr', 5), 'average');
+  assert.strictEqual(vm.signalQuality('sinr', 4), 'poor');
+  assert.strictEqual(vm.signalQuality('rsrq', -10), 'good');
+  assert.strictEqual(vm.signalQuality('rsrq', -15), 'average');
+  assert.strictEqual(vm.signalQuality('rsrq', -16), 'poor');
+  assert.strictEqual(vm.signalQuality('rsrq', null), 'none');
   const nodes = walk(c.render.call(vm, h));
   const styled = nodes.filter((n) => n.data && n.data.style && n.data.style.color)
     .map((n) => n.data.style.color);
-  assert.ok(styled.includes('var(--info-hover)'), 'rsrp level 3 -> good ramp token');
-  assert.ok(styled.includes('var(--warning)'), 'sinr level 2 -> fair ramp token');
+  assert.ok(styled.includes('var(--error)'), 'poor readings use red');
+  assert.ok(styled.includes('var(--warning)'), 'average readings use orange');
 });
 
 test('strip facts row carries the moved diagnostics fields (Cell/Channel/BW/RSSI)', () => {
@@ -624,6 +633,29 @@ test('mode gate: NSA is off unless Auto; SA off under 4G-only', () => {
   assert.doesNotMatch(textOf(c.render.call(vm, h)), /Off under/, 'no gate under Auto');
 });
 
+test('mode gate renders all dynamic mode guidance in Chinese', () => {
+  const oldWindow = global.window, oldDocument = global.document;
+  global.window = { MudiModemI18n: { getLanguage: () => 'zh-CN' } };
+  global.document = { documentElement: { lang: 'zh-CN' } };
+  try {
+    const c = loadChunk();
+    let vm = bandsVm(c, { meta: { mode: 'NR5G', plmn_matched: true } });
+    let txt = textOf(c.render.call(vm, h));
+    assert.match(txt, /在“仅 5G”模式下已停用/);
+    assert.match(txt, /请切换到“自动模式”后再使用/);
+    assert.match(txt, /请切换到“自动或仅 4G 模式”后再使用/);
+    assert.doesNotMatch(txt, /Off under|won't apply|Set mode/);
+
+    vm = bandsVm(c, { meta: { mode: 'LTE', plmn_matched: true } });
+    txt = textOf(c.render.call(vm, h));
+    assert.match(txt, /在“仅 4G”模式下已停用/);
+    assert.match(txt, /请切换到“自动或仅 5G 模式”后再使用/);
+  } finally {
+    global.window = oldWindow;
+    global.document = oldDocument;
+  }
+});
+
 test('blocked band cannot be toggled into the selection', () => {
   const c = loadChunk();
   const vm = bandsVm(c);
@@ -664,6 +696,26 @@ test('revert countdown banner renders with Keep/Revert and locks chips', () => {
   // no Apply button while pending
   assert.ok(!nodes.some((n) => n.data.staticClass && /mm-btn primary/.test(n.data.staticClass)),
     'Apply hidden during pending');
+});
+
+test('revert countdown banner renders its dynamic sentence in Chinese', () => {
+  const oldWindow = global.window, oldDocument = global.document;
+  global.window = { MudiModemI18n: { getLanguage: () => 'zh-CN' } };
+  global.document = { documentElement: { lang: 'zh-CN' } };
+  try {
+    const c = loadChunk();
+    const vm = bandsVm(c);
+    vm.pending = { remaining: 58, window: 60,
+      applied: { sa: '71', nsa: '71:41' }, done: false };
+    const txt = textOf(vm.renderRevert(h));
+    assert.match(txt, /已应用 5G-SA n71; 5G-NSA n71 n41/);
+    assert.match(txt, /若不选择“保留”，将在 58 秒后自动恢复/);
+    assert.match(txt, /请观察上方曲线/);
+    assert.doesNotMatch(txt, /Applied|Reverting|unless you keep/);
+  } finally {
+    global.window = oldWindow;
+    global.document = oldDocument;
+  }
 });
 
 test('Tracking is an in-page tab (lazy-loaded graph), not a route change', () => {
@@ -1256,6 +1308,26 @@ test('SIM tab renders two slot cards with honest DSDS badges', () => {
   // Roaming honesty on card 2.
   assert.ok(textOf(cards[1]).includes('Proximus BE'));
   assert.ok(textOf(cards[1]).includes('Roaming on AT&T'));
+});
+
+test('SIM tab renders the complete DSDS guidance in Chinese', () => {
+  const oldWindow = global.window, oldDocument = global.document;
+  global.window = { MudiModemI18n: { getLanguage: () => 'zh-CN' } };
+  global.document = { documentElement: { lang: 'zh-CN' } };
+  try {
+    const c = loadChunk();
+    const vm = makeVm(c, LIVE);
+    vm.tab = 'sim';
+    const txt = textOf(vm.renderSim(h));
+    assert.match(txt, /DSDS：两张 SIM 卡都可保持网络注册/);
+    assert.match(txt, /同一时间只有一张承载数据/);
+    assert.match(txt, /sub_id 必须对应当前活动的 SIM 订阅/);
+    assert.match(txt, /sub_id=0 会读取到错误 SIM 的响应/);
+    assert.doesNotMatch(txt, /both SIMs stay registered|AT users|answers for the wrong SIM/);
+  } finally {
+    global.window = oldWindow;
+    global.document = oldDocument;
+  }
 });
 
 test('SIM tab: "Carrying data" tracks the CONNECTED network, not a dialing retry', () => {
@@ -2532,11 +2604,14 @@ test('applyBattLimit: rejects GUI that maps below gauge 50 without RPC', async (
 // ---------------------------------------------------------------------------
 
 const LCD_OFF = { available: true, enabled: false, running: false,
-  brightness: 90, screen_timeout: 600, default_page: 0, error: null };
+  brightness: 90, screen_timeout: 600, default_page: 0,
+  stay_awake_charging: false, error: null };
 const LCD_ON = { available: true, enabled: true, running: true,
-  brightness: 80, screen_timeout: 300, default_page: 1, error: null };
+  brightness: 80, screen_timeout: 300, default_page: 1,
+  stay_awake_charging: true, error: null };
 const LCD_NA = { available: false, enabled: false, running: false,
-  brightness: 90, screen_timeout: 600, default_page: 0, error: "no front panel on this device" };
+  brightness: 90, screen_timeout: 600, default_page: 0,
+  stay_awake_charging: true, error: "no front panel on this device" };
 
 test('bands tab: Reset to default stages AUTO + all permitted bands and sends them', async () => {
   const calls = stubRpc([{ window: 60, applied: {} }]);
@@ -2698,6 +2773,7 @@ test('lcd tab: enabled renders controls + Running status', () => {
   assert.match(txt, /Show status on the front LCD/, 'enable label');
   assert.match(txt, /Brightness/, 'brightness row');
   assert.match(txt, /Screen timeout/, 'timeout row');
+  assert.match(txt, /Keep screen on while charging/, 'charging wake policy row');
   assert.match(txt, /Default page/, 'default page row');
   assert.match(txt, /Signal/, 'Signal is available as a default page');
   assert.match(txt, /Speedtest/, 'Speedtest is available as a default page');
@@ -2708,6 +2784,10 @@ test('lcd tab: enabled renders controls + Running status', () => {
   // knobs enabled when lc.enabled
   const num = nodes.find((n) => n.tag === 'input' && (n.data.attrs || {}).type === 'number');
   assert.ok(num && !num.data.attrs.disabled, 'brightness input enabled when on');
+  const checkboxes = nodes.filter((n) => n.tag === 'input' && (n.data.attrs || {}).type === 'checkbox');
+  assert.equal(checkboxes.length, 2, 'enable and charging wake checkboxes rendered');
+  assert.equal(checkboxes[1].data.domProps.checked, true, 'charging wake checkbox reflects snapshot');
+  assert.ok(!checkboxes[1].data.attrs.disabled, 'charging wake checkbox enabled while LCD is on');
 });
 
 test('lcd tab: disabled greys the knobs but keeps the checkbox', () => {
@@ -2718,6 +2798,8 @@ test('lcd tab: disabled greys the knobs but keeps the checkbox', () => {
   const nodes = walk(vm.renderLcd(h));
   const cb = nodes.find((n) => n.tag === 'input' && (n.data.attrs || {}).type === 'checkbox');
   assert.ok(cb && !cb.data.attrs.disabled, 'enable checkbox stays clickable');
+  const checkboxes = nodes.filter((n) => n.tag === 'input' && (n.data.attrs || {}).type === 'checkbox');
+  assert.ok(checkboxes[1].data.attrs.disabled, 'charging wake checkbox disabled while LCD is off');
   const num = nodes.find((n) => n.tag === 'input' && (n.data.attrs || {}).type === 'number');
   assert.ok(num && num.data.attrs.disabled, 'brightness disabled while off');
   assert.match(textOf(nodes), /Stopped/, 'status Stopped');
@@ -2746,6 +2828,23 @@ test('applyLcd posts set_lcd with the patch and stores the fresh snapshot', asyn
     assert.deepEqual(calls[0].params[3], { enabled: true });
     assert.equal(vm.lcd.enabled, true);
     assert.equal(vm.lcdBusy, false);
+  } finally { unstubRpc(); }
+});
+
+test('charging wake checkbox saves stay_awake_charging immediately', async () => {
+  const calls = stubRpc([Object.assign({}, LCD_ON, { stay_awake_charging: false })]);
+  try {
+    const vm = makeVm(loadChunk(), LIVE);
+    vm.tab = 'lcd';
+    vm.lcd = Object.assign({}, LCD_ON);
+    const nodes = walk(vm.renderLcd(h));
+    const checkboxes = nodes.filter((n) => n.tag === 'input' && (n.data.attrs || {}).type === 'checkbox');
+    checkboxes[1].data.on.change({ target: { checked: false } });
+    await Promise.resolve(); await Promise.resolve();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].params[2], 'set_lcd');
+    assert.deepEqual(calls[0].params[3], { stay_awake_charging: false });
+    assert.equal(vm.lcd.stay_awake_charging, false);
   } finally { unstubRpc(); }
 });
 

@@ -32,6 +32,8 @@ assert(ifaces.wired.up == true or ifaces.wired.up == false, "wired.up is a boole
 -- 2. run_speedtest refuses an invalid iface without touching anything.
 local bad = M.run_speedtest({ iface = "vpn" })
 assert(bad.error, "invalid iface must be refused")
+local bad_engine = M.run_speedtest({ iface = "cellular", engine = "other" })
+assert(bad_engine.error, "invalid engine must be refused")
 
 -- 3. get_speedtest_status / get_speedtest_history / clear_speedtest_history
 -- against isolated temp files (no real test run -- that's a separate LIVE
@@ -53,6 +55,9 @@ local all = M.get_speedtest_history({})
 assert(len(all.results) == 2, "expected 2 valid results (1 malformed skipped), got " .. len(all.results))
 local cellOnly = M.get_speedtest_history({ iface = "cellular" })
 assert(len(cellOnly.results) == 1 and cellOnly.results[1].iface == "cellular", "iface filter works")
+assert(cellOnly.results[1].engine == "cloudflare", "legacy result defaults to Cloudflare")
+local cloudOnly = M.get_speedtest_history({ engine = "cloudflare" })
+assert(len(cloudOnly.results) == 2, "engine filter includes legacy Cloudflare results")
 local since = M.get_speedtest_history({ since = 1000 })
 assert(len(since.results) == 1 and since.results[1].t == 2000, "since filter works")
 

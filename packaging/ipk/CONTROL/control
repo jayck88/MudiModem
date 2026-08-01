@@ -1,0 +1,10 @@
+Package: mudimodem-zh-cn
+Version: 1.2.5-zh.40
+Depends: libc, curl, python3-light
+Architecture: aarch64_cortex-a53
+Maintainer: MudiModem zh-CN contributors
+Section: net
+Priority: optional
+Description: MudiModem v1.2.5 simplified Chinese edition for GL-E5800
+ Integrated cellular tracking, SIM, band/cell lock, AT console, speed tests,
+ battery charge limit and optional 240x320 front-panel display.
