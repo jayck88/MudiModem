@@ -27,6 +27,7 @@ jobs:
 
       - name: Build OpenWrt IPK
         run: |
+          ./tools/build.sh
           chmod 0755 tools/build-ipk.sh
           chmod 0755 packaging/ipk/CONTROL/preinst
           chmod 0755 packaging/ipk/CONTROL/postinst
