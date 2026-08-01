@@ -70,7 +70,10 @@ chmod 0644 "$CONTROL/control" "$CONTROL/conffiles"
 
 mkdir -p "$(dirname "$OUTPUT")"
 rm -f "$OUTPUT"
-TAR_FLAGS="--format ustar --uid 0 --gid 0 --uname root --gname root"
+case "$(tar --version 2>/dev/null | head -n 1)" in
+  *GNU*) TAR_FLAGS="--format=ustar --owner=0 --group=0" ;;
+  *)     TAR_FLAGS="--format ustar --uid 0 --gid 0 --uname root --gname root" ;;
+esac
 COPYFILE_DISABLE=1 tar $TAR_FLAGS -czf "$WORK/control.tar.gz" -C "$CONTROL" .
 COPYFILE_DISABLE=1 tar $TAR_FLAGS -czf "$WORK/data.tar.gz" -C "$DATA" .
 cp "$ROOT/packaging/ipk/debian-binary" "$WORK/debian-binary"
